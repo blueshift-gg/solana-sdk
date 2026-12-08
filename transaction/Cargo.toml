@@ -83,6 +83,7 @@ solana-example-mocks = { path = "../example-mocks" }
 solana-hash = { workspace = true, features = ["atomic"] }
 solana-instruction = { workspace = true, features = ["borsh"] }
 solana-keypair = { workspace = true }
+solana-ml-dsa-keypair = { workspace = true }
 solana-nonce = { workspace = true }
 solana-packet = { workspace = true }
 solana-presigner = { workspace = true }

@@ -39,6 +39,12 @@ use {
 /// Seed prefix for typed signer addresses.
 pub const TYPED_SIGNER_SEED: &[u8] = b"typed-signer";
 
+/// Length of an ML-DSA-44 public key in bytes.
+pub const ML_DSA_44_PUBLIC_KEY_BYTES: usize = 1312;
+
+/// Length of an ML-DSA-44 signature in bytes.
+pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
+
 /// A transaction signature scheme.
 ///
 /// Every typed signature is the scheme followed by its data: a bump, a public
@@ -49,6 +55,8 @@ pub const TYPED_SIGNER_SEED: &[u8] = b"typed-signer";
 pub enum SignatureScheme {
     /// Ed25519. The signer's address is its public key.
     Ed25519 = 0x00,
+    /// ML-DSA-44 (FIPS 204), pure mode with an empty context string.
+    MlDsa44 = 0x01,
 }
 
 impl SignatureScheme {
@@ -56,6 +64,7 @@ impl SignatureScheme {
     pub const fn bump_len(self) -> usize {
         match self {
             Self::Ed25519 => 0,
+            Self::MlDsa44 => 1,
         }
     }
 
@@ -63,6 +72,7 @@ impl SignatureScheme {
     pub const fn public_key_len(self) -> usize {
         match self {
             Self::Ed25519 => 0,
+            Self::MlDsa44 => ML_DSA_44_PUBLIC_KEY_BYTES,
         }
     }
 
@@ -70,6 +80,7 @@ impl SignatureScheme {
     pub const fn signature_len(self) -> usize {
         match self {
             Self::Ed25519 => SIGNATURE_BYTES,
+            Self::MlDsa44 => ML_DSA_44_SIGNATURE_BYTES,
         }
     }
 
@@ -77,6 +88,7 @@ impl SignatureScheme {
     pub const fn data_len(self) -> usize {
         match self {
             Self::Ed25519 => SIGNATURE_BYTES,
+            Self::MlDsa44 => 1 + ML_DSA_44_PUBLIC_KEY_BYTES + ML_DSA_44_SIGNATURE_BYTES,
         }
     }
 
@@ -85,6 +97,7 @@ impl SignatureScheme {
     pub const fn prefixed_len(self) -> usize {
         match self {
             Self::Ed25519 => 1 + SIGNATURE_BYTES,
+            Self::MlDsa44 => 1 + 1 + ML_DSA_44_PUBLIC_KEY_BYTES + ML_DSA_44_SIGNATURE_BYTES,
         }
     }
 }
@@ -95,6 +108,7 @@ impl TryFrom<u8> for SignatureScheme {
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             0x00 => Ok(Self::Ed25519),
+            0x01 => Ok(Self::MlDsa44),
             _ => Err(TypedSignatureError::UnknownScheme(value)),
         }
     }
@@ -220,6 +234,20 @@ impl<'a> TypedSignature<'a> {
         }
         match self.scheme {
             SignatureScheme::Ed25519 => false,
+            SignatureScheme::MlDsa44 => {
+                use fips204::traits::{SerDes, Verifier};
+
+                let (Ok(public_key), Ok(signature)) =
+                    (self.public_key().try_into(), self.signature().try_into())
+                else {
+                    return false;
+                };
+                let Ok(public_key) = fips204::ml_dsa_44::PublicKey::try_from_bytes(public_key)
+                else {
+                    return false;
+                };
+                public_key.verify(message, signature, &[])
+            }
         }
     }
 }
@@ -366,6 +394,30 @@ impl TypedSignatures {
     /// Appends an Ed25519 signature.
     pub fn push_ed25519(&mut self, signature: &Signature) {
         self.push(TypedSignature::from(signature));
+    }
+
+    /// Appends a signature from its bump, public key and signature, without
+    /// an intermediate copy.
+    pub fn push_parts(
+        &mut self,
+        scheme: SignatureScheme,
+        bump: u8,
+        public_key: &[u8],
+        signature: &[u8],
+    ) -> Result<(), TypedSignatureError> {
+        if public_key.len() != scheme.public_key_len() || signature.len() != scheme.signature_len()
+        {
+            return Err(TypedSignatureError::InvalidLength);
+        }
+        self.bytes.reserve(scheme.prefixed_len());
+        self.bytes.push(scheme as u8);
+        if scheme.bump_len() > 0 {
+            self.bytes.push(bump);
+        }
+        self.bytes.extend_from_slice(public_key);
+        self.bytes.extend_from_slice(signature);
+        self.len = self.len.saturating_add(1);
+        Ok(())
     }
 
     /// Replaces the signature at `index`, which may use a different scheme.
@@ -629,29 +681,43 @@ impl<T: Signer + ?Sized> TypedSigner for T {
 
 #[cfg(test)]
 mod tests {
-    use {super::*, alloc::vec, solana_keypair::Keypair};
+    use {
+        super::*,
+        alloc::{vec, vec::Vec},
+        solana_keypair::Keypair,
+    };
+
+    fn ml_dsa_data(bump: u8) -> Vec<u8> {
+        [
+            &[bump][..],
+            &[4; ML_DSA_44_PUBLIC_KEY_BYTES],
+            &[5; ML_DSA_44_SIGNATURE_BYTES],
+        ]
+        .concat()
+    }
 
     #[test]
     fn scheme_round_trips_through_u8() {
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            assert_eq!(SignatureScheme::try_from(scheme as u8), Ok(scheme));
+        }
         assert_eq!(
-            SignatureScheme::try_from(SignatureScheme::Ed25519 as u8),
-            Ok(SignatureScheme::Ed25519)
-        );
-        assert_eq!(
-            SignatureScheme::try_from(0x01),
-            Err(TypedSignatureError::UnknownScheme(0x01))
+            SignatureScheme::try_from(0x02),
+            Err(TypedSignatureError::UnknownScheme(0x02))
         );
     }
 
     #[test]
     fn scheme_layouts() {
-        let scheme = SignatureScheme::Ed25519;
-        assert_eq!(
-            scheme.data_len(),
-            scheme.bump_len() + scheme.public_key_len() + scheme.signature_len()
-        );
-        assert_eq!(scheme.prefixed_len(), 1 + scheme.data_len());
-        assert_eq!(scheme.prefixed_len(), 65);
+        for scheme in [SignatureScheme::Ed25519, SignatureScheme::MlDsa44] {
+            assert_eq!(
+                scheme.data_len(),
+                scheme.bump_len() + scheme.public_key_len() + scheme.signature_len()
+            );
+            assert_eq!(scheme.prefixed_len(), 1 + scheme.data_len());
+        }
+        assert_eq!(SignatureScheme::Ed25519.prefixed_len(), 65);
+        assert_eq!(SignatureScheme::MlDsa44.prefixed_len(), 3734);
     }
 
     #[test]
@@ -663,6 +729,46 @@ mod tests {
             None
         );
         assert_eq!(find_address(SignatureScheme::Ed25519, &[]), None);
+    }
+
+    #[test]
+    fn ml_dsa_44_address_is_off_curve_system_program_pda() {
+        let public_key = [7u8; ML_DSA_44_PUBLIC_KEY_BYTES];
+        let (address, bump) = find_address(SignatureScheme::MlDsa44, &public_key).unwrap();
+        assert!(!address.is_on_curve());
+        assert_eq!(
+            derive_address(SignatureScheme::MlDsa44, bump, &public_key),
+            Some(address)
+        );
+        let expected = Address::create_program_address(
+            &[
+                b"typed-signer",
+                &[0x01],
+                solana_sha256_hasher::hash(&public_key).as_ref(),
+                &[bump],
+            ],
+            &system_program::ID,
+        )
+        .unwrap();
+        assert_eq!(address, expected);
+    }
+
+    #[test]
+    fn address_commits_to_scheme_and_public_key() {
+        let public_key = [7u8; ML_DSA_44_PUBLIC_KEY_BYTES];
+        let mut other_key = public_key;
+        other_key[0] ^= 1;
+        let (address, _) = find_address(SignatureScheme::MlDsa44, &public_key).unwrap();
+        let (other, _) = find_address(SignatureScheme::MlDsa44, &other_key).unwrap();
+        assert_ne!(address, other);
+    }
+
+    #[test]
+    fn derive_address_rejects_wrong_length() {
+        assert_eq!(
+            derive_address(SignatureScheme::MlDsa44, 255, &[0; 32]),
+            None
+        );
     }
 
     #[test]
@@ -679,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_fields() {
+    fn fields_split_by_scheme() {
         let ed25519 = Signature::from([3; 64]);
         let signature = TypedSignature::from(&ed25519);
         assert_eq!(signature.bump(), 0);
@@ -687,6 +793,17 @@ mod tests {
         assert_eq!(signature.signature(), ed25519.as_ref());
         assert_eq!(signature.as_ed25519(), Some(&ed25519));
         assert_eq!(signature.derived_address(), None);
+
+        let data = ml_dsa_data(254);
+        let signature = TypedSignature::new(SignatureScheme::MlDsa44, &data).unwrap();
+        assert_eq!(signature.bump(), 254);
+        assert_eq!(signature.public_key(), &[4; ML_DSA_44_PUBLIC_KEY_BYTES]);
+        assert_eq!(signature.signature(), &[5; ML_DSA_44_SIGNATURE_BYTES]);
+        assert_eq!(signature.as_ed25519(), None);
+        assert_eq!(
+            alloc::string::ToString::to_string(&signature),
+            bs58::encode(&data).into_string()
+        );
     }
 
     #[test]
@@ -708,8 +825,16 @@ mod tests {
             Err(TypedSignatureError::InvalidLength)
         );
         assert_eq!(
+            TypedSignature::new(SignatureScheme::MlDsa44, &[0; 64]),
+            Err(TypedSignatureError::InvalidLength)
+        );
+        assert_eq!(
             TypedSignature::new(SignatureScheme::Ed25519, &[3; 64]),
             Ok(TypedSignature::from(&Signature::from([3; 64])))
+        );
+        assert_eq!(
+            TypedSignatures::new().push_parts(SignatureScheme::MlDsa44, 1, &[0; 32], &[0; 64]),
+            Err(TypedSignatureError::InvalidLength)
         );
     }
 
@@ -740,8 +865,12 @@ mod tests {
             Err(TypedSignatureError::Truncated)
         );
         assert_eq!(
-            TypedSignature::from_prefixed_bytes(&[0x01; 65]),
-            Err(TypedSignatureError::UnknownScheme(0x01))
+            TypedSignature::from_prefixed_bytes(&[0x02; 65]),
+            Err(TypedSignatureError::UnknownScheme(0x02))
+        );
+        assert_eq!(
+            TypedSignature::from_prefixed_bytes(&[0x01; 3733]),
+            Err(TypedSignatureError::Truncated)
         );
         assert_eq!(
             TypedSignature::from_prefixed_bytes(&[0x00; 64]),
@@ -786,6 +915,51 @@ mod tests {
         signatures.clear();
         assert!(signatures.is_empty());
         assert!(signatures.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn signatures_mix_schemes() {
+        let ed25519 = Signature::from([3; 64]);
+        let data = ml_dsa_data(254);
+
+        let mut signatures = TypedSignatures::unsigned(2);
+        // Replacing an Ed25519 placeholder with an ML-DSA-44 signature grows
+        // the entry in place.
+        signatures.set(
+            0,
+            TypedSignature::new(SignatureScheme::MlDsa44, &data).unwrap(),
+        );
+        signatures.set(1, TypedSignature::from(&ed25519));
+        assert_eq!(signatures.len(), 2);
+        assert_eq!(signatures.as_bytes().len(), 3734 + 65);
+        assert_eq!(
+            signatures.as_bytes(),
+            [&[0x01][..], &data, &[0x00], ed25519.as_ref()].concat()
+        );
+        assert_eq!(signatures.get(0).unwrap().data(), data);
+        assert_eq!(signatures.get(1).unwrap(), ed25519);
+
+        let mut from_parts = TypedSignatures::new();
+        from_parts
+            .push_parts(
+                SignatureScheme::MlDsa44,
+                254,
+                &[4; ML_DSA_44_PUBLIC_KEY_BYTES],
+                &[5; ML_DSA_44_SIGNATURE_BYTES],
+            )
+            .unwrap();
+        from_parts.push_ed25519(&ed25519);
+        assert_eq!(from_parts, signatures);
+        assert_eq!(
+            TypedSignatures::from_prefixed_bytes(signatures.as_bytes()).unwrap(),
+            signatures
+        );
+
+        // Shrinking the entry back to Ed25519 also works in place.
+        signatures.set(0, TypedSignature::from(&ed25519));
+        assert_eq!(signatures, [ed25519, ed25519]);
+        signatures.truncate(1);
+        assert_eq!(signatures, [ed25519]);
     }
 
     #[test]

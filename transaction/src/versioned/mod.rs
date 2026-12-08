@@ -71,7 +71,7 @@ impl TransactionVersion {
     feature = "stable-abi",
     derive(AbiExample, StableAbi),
     frozen_abi(
-        abi_digest = "6bdMsX2Lhj6pQBSex8emqqmgdXaLbUP51JAE44awZoQf",
+        abi_digest = "Ei1kekumcytouQP88oei2moh8Gf4CQNet6y74azv388v",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
@@ -154,14 +154,19 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
                 TypedSignatures::from(<Vec<Signature> as StableAbi>::random(rng)),
             ),
             2 => {
-                let signatures = (0..header.num_required_signatures)
-                    .map(|_| Signature::random(rng))
-                    .collect::<Vec<_>>()
-                    .into();
+                let config: v1::TransactionConfig = StableAbi::random(rng);
+                let mut signatures = TypedSignatures::new();
+                for _ in 0..header.num_required_signatures {
+                    if config.typed_signatures && rng.random::<bool>() {
+                        push_random_ml_dsa_44_signature(rng, &mut signatures);
+                    } else {
+                        signatures.push_ed25519(&Signature::random(rng));
+                    }
+                }
                 (
                     VersionedMessage::V1(v1::Message {
                         header,
-                        config: StableAbi::random(rng),
+                        config,
                         lifetime_specifier: StableAbi::random(rng),
                         account_keys: <Vec<Address> as StableAbi>::random(rng),
                         instructions: <Vec<CompiledInstruction> as StableAbi>::random(rng),
@@ -177,6 +182,25 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
             message,
         }
     }
+}
+
+#[cfg(feature = "stable-abi")]
+fn push_random_ml_dsa_44_signature<R: solana_frozen_abi::rand::Rng + ?Sized>(
+    rng: &mut R,
+    signatures: &mut TypedSignatures,
+) {
+    use solana_typed_signature::{
+        SignatureScheme, ML_DSA_44_PUBLIC_KEY_BYTES, ML_DSA_44_SIGNATURE_BYTES,
+    };
+
+    let bump = rng.random();
+    let mut public_key = [0; ML_DSA_44_PUBLIC_KEY_BYTES];
+    rng.fill_bytes(&mut public_key);
+    let mut signature = [0; ML_DSA_44_SIGNATURE_BYTES];
+    rng.fill_bytes(&mut signature);
+    signatures
+        .push_parts(SignatureScheme::MlDsa44, bump, &public_key, &signature)
+        .unwrap();
 }
 
 impl From<Transaction> for VersionedTransaction {
@@ -1429,30 +1453,65 @@ mod tests {
     mod typed_signatures {
         use {
             super::*,
-            solana_typed_signature::{SignatureScheme, TransactionId},
+            solana_ml_dsa_keypair::MlDsa44Keypair,
+            solana_typed_signature::{
+                SignatureScheme, TransactionId, ML_DSA_44_PUBLIC_KEY_BYTES,
+                ML_DSA_44_SIGNATURE_BYTES,
+            },
         };
 
-        /// A v1 transfer with typed signatures enabled, paid for by one signer
-        /// and co-signed by another.
-        fn typed_transaction() -> (Keypair, Keypair, VersionedTransaction) {
-            let fee_payer = Keypair::new();
-            let cosigner = Keypair::new();
+        /// Builds a single ML-DSA-44 typed signature from its parts.
+        fn ml_dsa_signature(bump: u8, public_key: &[u8], signature: &[u8]) -> TypedSignatures {
+            let mut signatures = TypedSignatures::new();
+            signatures
+                .push_parts(SignatureScheme::MlDsa44, bump, public_key, signature)
+                .unwrap();
+            signatures
+        }
+
+        /// Signs `message` with each typed signer, in order.
+        fn sign_all(message: &VersionedMessage, signers: &[&dyn TypedSigner]) -> TypedSignatures {
+            let message = message.serialize();
+            let mut signatures = TypedSignatures::new();
+            for signer in signers {
+                signer.try_sign_typed(&message, &mut signatures).unwrap();
+            }
+            signatures
+        }
+
+        /// A v1 transfer paid for by an ML-DSA-44 signer and co-signed by an
+        /// Ed25519 signer.
+        fn typed_message(
+            fee_payer: &MlDsa44Keypair,
+            cosigner: &Keypair,
+            config: TransactionConfig,
+        ) -> VersionedMessage {
             let instruction = Instruction::new_with_bytes(
                 solana_sdk_ids::system_program::ID,
                 &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
                 vec![
-                    AccountMeta::new(fee_payer.pubkey(), true),
+                    AccountMeta::new(fee_payer.address(), true),
                     AccountMeta::new(cosigner.pubkey(), true),
                 ],
             );
-            let message = VersionedMessage::V1(
+            VersionedMessage::V1(
                 Message::try_compile_with_config(
-                    &fee_payer.pubkey(),
+                    &fee_payer.address(),
                     &[instruction],
                     Hash::new_unique(),
-                    TransactionConfig::empty().with_typed_signatures(),
+                    config,
                 )
                 .unwrap(),
+            )
+        }
+
+        fn typed_transaction() -> (MlDsa44Keypair, Keypair, VersionedTransaction) {
+            let fee_payer = MlDsa44Keypair::new();
+            let cosigner = Keypair::new();
+            let message = typed_message(
+                &fee_payer,
+                &cosigner,
+                TransactionConfig::empty().with_typed_signatures(),
             );
             let tx =
                 VersionedTransaction::try_new_typed(message, &[&cosigner, &fee_payer]).unwrap();
@@ -1462,14 +1521,16 @@ mod tests {
         #[test]
         fn try_new_typed_signs_in_message_order() {
             let (fee_payer, cosigner, tx) = typed_transaction();
-            let message = tx.message.serialize();
+            assert_eq!(tx.signatures.len(), 2);
             assert_eq!(
-                tx.signatures,
-                vec![
-                    fee_payer.sign_message(&message),
-                    cosigner.sign_message(&message),
-                ]
+                tx.signatures.get(0).unwrap().scheme(),
+                SignatureScheme::MlDsa44
             );
+            assert_eq!(
+                tx.signatures.get(1).unwrap(),
+                cosigner.sign_message(&tx.message.serialize())
+            );
+            assert_eq!(tx.message.static_account_keys()[0], fee_payer.address());
             assert!(tx.sanitize().is_ok());
             assert!(tx.is_signed());
             assert!(tx.verify_and_hash_message().is_ok());
@@ -1477,21 +1538,33 @@ mod tests {
 
         #[test]
         fn wire_layout_and_round_trip() {
-            let (_, _, tx) = typed_transaction();
+            let (fee_payer, _, tx) = typed_transaction();
             let serialized = wincode::serialize(&tx).unwrap();
             let message_bytes = tx.message.serialize();
+            assert_eq!(&serialized[..message_bytes.len()], &message_bytes[..]);
 
-            // Each signature is prefixed with its scheme.
-            let mut expected = message_bytes;
-            for signature in &tx.signatures {
-                expected.push(SignatureScheme::Ed25519 as u8);
-                expected.extend_from_slice(signature.as_ed25519().unwrap().as_ref());
-            }
-            assert_eq!(serialized, expected);
+            let ml_dsa = tx.signatures.get(0).unwrap();
+            assert_eq!(ml_dsa.scheme(), SignatureScheme::MlDsa44);
+            let mut expected = vec![SignatureScheme::MlDsa44 as u8, fee_payer.bump()];
+            expected.extend_from_slice(fee_payer.public_key());
+            expected.extend_from_slice(ml_dsa.signature());
+            expected.push(SignatureScheme::Ed25519 as u8);
+            expected
+                .extend_from_slice(tx.signatures.get(1).unwrap().as_ed25519().unwrap().as_ref());
+            assert_eq!(&serialized[message_bytes.len()..], &expected[..]);
             assert_eq!(
-                wincode::serialized_size(&tx).unwrap(),
-                expected.len() as u64
+                serialized.len(),
+                message_bytes.len()
+                    + 1
+                    + 1
+                    + ML_DSA_44_PUBLIC_KEY_BYTES
+                    + ML_DSA_44_SIGNATURE_BYTES
+                    + 1
+                    + SIGNATURE_SIZE
             );
+            // A single ML-DSA-44 signer fits within the current 4096-byte v1
+            // transaction size limit.
+            assert!(serialized.len() <= 4096);
 
             let deserialized: VersionedTransaction = wincode::deserialize(&serialized).unwrap();
             assert_eq!(deserialized, tx);
@@ -1499,19 +1572,48 @@ mod tests {
         }
 
         #[test]
-        fn ed25519_signatures_returns_plain_signatures() {
-            let (fee_payer, cosigner, tx) = typed_transaction();
-            let message = tx.message.serialize();
-            assert_eq!(
-                tx.ed25519_signatures(),
-                Some(vec![
-                    fee_payer.sign_message(&message),
-                    cosigner.sign_message(&message),
-                ])
+        fn typed_v1_without_ml_dsa_signers_uses_prefixed_ed25519() {
+            let payer = Keypair::new();
+            let message = VersionedMessage::V1(
+                Message::try_compile_with_config(
+                    &payer.pubkey(),
+                    &[],
+                    Hash::new_unique(),
+                    TransactionConfig::empty().with_typed_signatures(),
+                )
+                .unwrap(),
             );
+            let tx = VersionedTransaction::try_new_typed(message, &[&payer]).unwrap();
+            let serialized = wincode::serialize(&tx).unwrap();
+            let signatures = &serialized[serialized.len() - 1 - SIGNATURE_SIZE..];
+            assert_eq!(signatures[0], SignatureScheme::Ed25519 as u8);
+            assert_eq!(
+                wincode::deserialize::<VersionedTransaction>(&serialized).unwrap(),
+                tx
+            );
+        }
+
+        #[test]
+        fn ed25519_signatures_returns_plain_signatures() {
+            let (_, _, tx) = typed_transaction();
+            assert_eq!(tx.ed25519_signatures(), None);
+
+            let payer = Keypair::new();
+            let message = VersionedMessage::V1(
+                Message::try_compile_with_config(
+                    &payer.pubkey(),
+                    &[],
+                    Hash::new_unique(),
+                    TransactionConfig::empty().with_typed_signatures(),
+                )
+                .unwrap(),
+            );
+            let tx = VersionedTransaction::try_new_typed(message, &[&payer]).unwrap();
+            let signature = payer.sign_message(&tx.message.serialize());
+            assert_eq!(tx.ed25519_signatures(), Some(vec![signature]));
             assert_eq!(
                 tx.signatures.get(0).unwrap().to_string(),
-                fee_payer.sign_message(&message).to_string()
+                signature.to_string()
             );
         }
 
@@ -1519,17 +1621,34 @@ mod tests {
         fn verification_fails_on_tampering() {
             let (_, _, tx) = typed_transaction();
 
+            let signature = tx.signatures.get(0).unwrap();
+            let rebuild = |bump: u8, signature_bytes: &[u8]| {
+                ml_dsa_signature(bump, signature.public_key(), signature_bytes)
+            };
+
             let mut tampered = tx.clone();
-            let mut bytes = *tampered
+            let mut flipped = signature.signature().to_vec();
+            flipped[0] ^= 1;
+            tampered
                 .signatures
-                .get(0)
-                .unwrap()
-                .as_ed25519()
-                .unwrap()
-                .as_array();
-            bytes[0] ^= 1;
-            tampered.signatures.set(0, (&Signature::from(bytes)).into());
+                .set(0, rebuild(signature.bump(), &flipped).get(0).unwrap());
             assert!(tampered.verify_and_hash_message().is_err());
+
+            let mut wrong_bump = tx.clone();
+            wrong_bump.signatures.set(
+                0,
+                rebuild(signature.bump().wrapping_sub(1), signature.signature())
+                    .get(0)
+                    .unwrap(),
+            );
+            assert!(wrong_bump.verify_and_hash_message().is_err());
+
+            let mut other_key = tx.clone();
+            let other = MlDsa44Keypair::new();
+            other_key
+                .signatures
+                .set(0, sign_all(&tx.message, &[&other]).get(0).unwrap());
+            assert!(other_key.verify_and_hash_message().is_err());
 
             let mut other_message = tx;
             other_message
@@ -1539,17 +1658,64 @@ mod tests {
         }
 
         #[test]
+        fn typed_signers_require_typed_signatures_config() {
+            let fee_payer = MlDsa44Keypair::new();
+            let cosigner = Keypair::new();
+            let message = typed_message(&fee_payer, &cosigner, TransactionConfig::empty());
+            assert_eq!(
+                VersionedTransaction::try_new_typed(message.clone(), &[&fee_payer, &cosigner]),
+                Err(SignerError::InvalidInput(
+                    "typed signatures are not enabled for this message".to_string()
+                ))
+            );
+
+            // A typed signature in a message without typed signatures enabled
+            // fails sanitization and cannot be serialized.
+            let tx = VersionedTransaction {
+                signatures: sign_all(&message, &[&fee_payer, &cosigner]),
+                message,
+            };
+            assert_eq!(tx.sanitize(), Err(SanitizeError::InvalidValue));
+            assert!(wincode::serialize(&tx).is_err());
+            assert!(tx.clone().into_legacy_transaction().is_none());
+            assert!(sanitized::SanitizedVersionedTransaction::try_new(tx).is_err());
+        }
+
+        #[test]
+        fn typed_signatures_are_rejected_in_legacy_and_v0() {
+            let fee_payer = MlDsa44Keypair::new();
+            let signer = Keypair::new();
+            for version in [0, 1] {
+                let message = signing_message(version, fee_payer.address(), signer.pubkey());
+                let tx = VersionedTransaction {
+                    signatures: sign_all(&message, &[&fee_payer, &signer]),
+                    message,
+                };
+                assert_eq!(tx.sanitize(), Err(SanitizeError::InvalidValue));
+                assert!(wincode::serialize(&tx).is_err());
+            }
+        }
+
+        #[test]
         fn deserialize_rejects_malformed_typed_signatures() {
             let (_, _, tx) = typed_transaction();
             let serialized = wincode::serialize(&tx).unwrap();
             let offset = tx.message.serialize().len();
 
             let mut unknown_scheme = serialized.clone();
-            unknown_scheme[offset] = 0xff;
+            unknown_scheme[offset] = 0x02;
             assert!(wincode::deserialize::<VersionedTransaction>(&unknown_scheme).is_err());
 
             let truncated = &serialized[..serialized.len() - 1];
             assert!(wincode::deserialize::<VersionedTransaction>(truncated).is_err());
+
+            // Swapping the ML-DSA-44 entry's scheme to Ed25519 misaligns every
+            // following entry.
+            let mut wrong_scheme = serialized;
+            wrong_scheme[offset] = SignatureScheme::Ed25519 as u8;
+            assert!(wincode::deserialize::<VersionedTransaction>(&wrong_scheme)
+                .map(|tx| tx.verify_and_hash_message().is_err())
+                .unwrap_or(true));
         }
 
         /// Without typed signatures, transactions serialize exactly as before:
@@ -1622,6 +1788,43 @@ mod tests {
         }
 
         #[test]
+        fn ed25519_only_layouts_reject_typed_signatures() {
+            let (fee_payer, cosigner, _) = typed_transaction();
+            let message = typed_message(&fee_payer, &cosigner, TransactionConfig::empty());
+            let mut signatures = sign_all(&message, &[&fee_payer]);
+            signatures.push_ed25519(&Signature::default());
+            let tx = VersionedTransaction {
+                signatures,
+                message,
+            };
+            assert!(wincode::serialized_size(&tx).is_err());
+            assert!(wincode::serialize(&tx).is_err());
+        }
+
+        #[test]
+        fn ml_dsa_signature_with_unrelated_address_fails_verification() {
+            let (_, _, tx) = typed_transaction();
+            let mut forged = tx;
+            forged.signatures.set(
+                0,
+                ml_dsa_signature(
+                    255,
+                    &[0; ML_DSA_44_PUBLIC_KEY_BYTES],
+                    &[0; ML_DSA_44_SIGNATURE_BYTES],
+                )
+                .get(0)
+                .unwrap(),
+            );
+            assert!(forged.verify_and_hash_message().is_err());
+        }
+
+        #[test]
+        fn serde_rejects_typed_signatures() {
+            let (_, _, tx) = typed_transaction();
+            assert!(bincode::serialize(&tx).is_err());
+        }
+
+        #[test]
         fn sanitized_transaction_verifies_typed_signatures() {
             use {
                 crate::sanitized::{MessageHash, SanitizedTransaction},
@@ -1637,7 +1840,8 @@ mod tests {
                 &HashSet::default(),
             )
             .unwrap();
-            assert_eq!(sanitized.message().fee_payer(), &fee_payer.pubkey());
+            assert_eq!(sanitized.signature().scheme(), SignatureScheme::MlDsa44);
+            assert_eq!(sanitized.message().fee_payer(), &fee_payer.address());
             assert!(sanitized.verify().is_ok());
         }
 
@@ -1672,6 +1876,21 @@ mod tests {
         #[test]
         fn typed_transactions_are_identified_by_message_hash() {
             let (_, _, tx) = typed_transaction();
+            let expected = TransactionId::MessageHash(tx.message.hash());
+            assert_id(tx, expected);
+
+            // Even when every signer is Ed25519.
+            let payer = Keypair::new();
+            let message = VersionedMessage::V1(
+                Message::try_compile_with_config(
+                    &payer.pubkey(),
+                    &[],
+                    Hash::new_unique(),
+                    TransactionConfig::empty().with_typed_signatures(),
+                )
+                .unwrap(),
+            );
+            let tx = VersionedTransaction::try_new_typed(message, &[&payer]).unwrap();
             let expected = TransactionId::MessageHash(tx.message.hash());
             assert_ne!(
                 Some(expected),
