@@ -457,6 +457,10 @@ unsafe impl<C: ConfigCore> SchemaWrite<C> for Message {
         if let Some(value) = src.config.heap_size {
             writer.write(&value.to_le_bytes())?;
         }
+        if src.config.typed_signatures {
+            // Reserved config value; always zero (SIMD-0759).
+            writer.write(&0u32.to_le_bytes())?;
+        }
 
         for ix in &src.instructions {
             writer.write(&[ix.program_id_index, ix.accounts.len() as u8])?;
@@ -530,6 +534,16 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for Message {
         }
         if config_mask.has_heap_size() {
             config.heap_size = Some(u32::from_le_bytes(reader.take_array()?));
+        }
+        if config_mask.has_typed_signatures() {
+            // The typed signatures config value is reserved and must be zero
+            // (SIMD-0759); a non-zero value could not round-trip.
+            if u32::from_le_bytes(reader.take_array()?) != 0 {
+                return Err(wincode::error::invalid_value(
+                    "invalid typed signatures config value",
+                ));
+            }
+            config.typed_signatures = true;
         }
 
         // SAFETY:
@@ -709,6 +723,12 @@ mod tests {
         #[must_use]
         pub fn heap_size(mut self, size: u32) -> Self {
             self.config.heap_size = Some(size);
+            self
+        }
+
+        #[must_use]
+        pub fn typed_signatures(mut self) -> Self {
+            self.config.typed_signatures = true;
             self
         }
 
@@ -1239,6 +1259,7 @@ mod tests {
             .compute_unit_limit(200_000)
             .loaded_accounts_data_size_limit(1_000_000)
             .heap_size(65536)
+            .typed_signatures()
             .instruction(CompiledInstruction {
                 program_id_index: 1,
                 accounts: vec![0],
@@ -1250,6 +1271,37 @@ mod tests {
         let serialized = wincode::serialize(&message).unwrap();
         let deserialized = deserialize(&serialized).unwrap();
         assert_eq!(message.config, deserialized.config);
+    }
+
+    #[test]
+    fn typed_signatures_config_value_must_be_zero() {
+        let message = MessageBuilder::default()
+            .required_signatures(1)
+            .lifetime_specifier(Hash::new_unique())
+            .accounts(vec![Address::new_unique(), Address::new_unique()])
+            .typed_signatures()
+            .instruction(CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: vec![],
+            })
+            .build()
+            .unwrap();
+
+        let mut serialized = wincode::serialize(&message).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(serialized[3..7].try_into().unwrap()),
+            TransactionConfigMask::TYPED_SIGNATURES
+        );
+
+        // The only config value is the reserved typed signatures value, which
+        // follows the fixed header and the two addresses.
+        let value_offset = FIXED_HEADER_SIZE + 2 * size_of::<Address>();
+        assert_eq!(serialized[value_offset..value_offset + 4], [0; 4]);
+        assert_eq!(deserialize(&serialized).unwrap(), message);
+
+        serialized[value_offset] = 1;
+        assert!(deserialize(&serialized).is_err());
     }
 
     #[test]

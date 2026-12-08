@@ -25,6 +25,7 @@ frozen-abi = [
     "solana-message/frozen-abi",
     "solana-signature/frozen-abi",
     "solana-transaction-error/frozen-abi",
+    "solana-typed-signature/frozen-abi",
     "stable-abi",
 ]
 stable-abi = [
@@ -33,6 +34,7 @@ stable-abi = [
     "solana-message/stable-abi",
     "solana-signature/stable-abi",
     "solana-transaction-error/stable-abi",
+    "solana-typed-signature/stable-abi",
 ]
 serde = [
     "dep:serde",
@@ -44,7 +46,7 @@ serde = [
     "solana-short-vec/serde",
 ]
 std = ["solana-message/std"]
-verify = ["blake3", "solana-signature/verify"]
+verify = ["blake3", "solana-signature/verify", "solana-typed-signature/verify"]
 wincode = [
     "dep:solana-signer",
     "dep:wincode",
@@ -69,6 +71,7 @@ solana-short-vec = { workspace = true, optional = true }
 solana-signature = { workspace = true }
 solana-signer = { workspace = true, optional = true }
 solana-transaction-error = { workspace = true }
+solana-typed-signature = { workspace = true }
 wincode = { workspace = true, optional = true, features = ["alloc"] }
 
 [dev-dependencies]

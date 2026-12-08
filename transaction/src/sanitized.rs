@@ -10,8 +10,8 @@ use {
         AddressLoader, LegacyMessage, SanitizedMessage, SanitizedVersionedMessage,
         VersionedMessage,
     },
-    solana_signature::Signature,
     solana_transaction_error::{TransactionError, TransactionResult},
+    solana_typed_signature::{TransactionId, TypedSignature, TypedSignatures},
     std::collections::HashSet,
 };
 #[cfg(feature = "blake3")]
@@ -27,7 +27,11 @@ pub const MAX_TX_ACCOUNT_LOCKS: usize = 128;
 pub struct SanitizedTransaction {
     message: SanitizedMessage,
     message_hash: Hash,
-    signatures: Vec<Signature>,
+    signatures: TypedSignatures,
+}
+
+fn uses_typed_signatures(message: &SanitizedMessage) -> bool {
+    matches!(message, SanitizedMessage::V1(message) if message.message.config.typed_signatures)
 }
 
 /// Set of accounts that must be locked for safe transaction processing
@@ -126,7 +130,7 @@ impl SanitizedTransaction {
                 tx.message,
                 reserved_account_keys,
             )),
-            signatures: tx.signatures,
+            signatures: tx.signatures.into(),
         })
     }
 
@@ -142,12 +146,16 @@ impl SanitizedTransaction {
     pub fn try_new_from_fields(
         message: SanitizedMessage,
         message_hash: Hash,
-        signatures: Vec<Signature>,
+        signatures: TypedSignatures,
     ) -> TransactionResult<Self> {
         VersionedTransaction::sanitize_signatures_inner(
             usize::from(message.header().num_required_signatures),
             message.static_account_keys().len(),
             signatures.len(),
+        )?;
+        VersionedTransaction::sanitize_signature_schemes(
+            uses_typed_signatures(&message),
+            &signatures,
         )?;
 
         Ok(Self {
@@ -164,12 +172,32 @@ impl SanitizedTransaction {
     /// Sanitized transactions must have at least one signature because the
     /// number of signatures must be greater than or equal to the message header
     /// value `num_required_signatures` which must be greater than 0 itself.
-    pub fn signature(&self) -> &Signature {
-        &self.signatures[0]
+    pub fn signature(&self) -> TypedSignature<'_> {
+        self.signatures
+            .first()
+            .expect("sanitized transactions have at least one signature")
+    }
+
+    /// Return the transaction's identifier ([SIMD-0759]).
+    ///
+    /// Transactions with typed signatures enabled are identified by their
+    /// message hash. All other transactions are identified by their first
+    /// signature.
+    ///
+    /// [SIMD-0759]: https://github.com/solana-foundation/solana-improvement-documents/pull/759
+    pub fn id(&self) -> TransactionId {
+        match self.signature().as_ed25519() {
+            Some(signature) if !uses_typed_signatures(&self.message) => {
+                TransactionId::Signature(*signature)
+            }
+            // Only transactions with typed signatures enabled may have a
+            // first signature other than Ed25519.
+            _ => TransactionId::MessageHash(self.message_hash),
+        }
     }
 
     /// Return the list of signatures for this transaction
-    pub fn signatures(&self) -> &[Signature] {
+    pub fn signatures(&self) -> &TypedSignatures {
         &self.signatures
     }
 
@@ -257,7 +285,7 @@ impl SanitizedTransaction {
     /// Verify the transaction signatures
     pub fn verify(&self) -> TransactionResult<()> {
         let message_bytes = self.message_data();
-        crate::verify_signatures(
+        crate::verify_typed_signatures(
             &self.signatures,
             self.message.static_account_keys(),
             &message_bytes,
@@ -281,7 +309,7 @@ impl SanitizedTransaction {
     #[cfg(feature = "dev-context-only-utils")]
     pub fn new_for_tests(
         message: SanitizedMessage,
-        signatures: Vec<Signature>,
+        signatures: TypedSignatures,
     ) -> SanitizedTransaction {
         SanitizedTransaction {
             message,
@@ -327,25 +355,21 @@ mod tests {
         assert!(SanitizedTransaction::try_new_from_fields(
             legacy_message.clone(),
             Hash::new_unique(),
-            vec![],
+            TypedSignatures::new(),
         )
         .is_err());
         // Too many signatures
         assert!(SanitizedTransaction::try_new_from_fields(
             legacy_message.clone(),
             Hash::new_unique(),
-            vec![
-                Signature::default(),
-                Signature::default(),
-                Signature::default()
-            ],
+            TypedSignatures::unsigned(3),
         )
         .is_err());
         // Correct number of signatures.
         assert!(SanitizedTransaction::try_new_from_fields(
             legacy_message,
             Hash::new_unique(),
-            vec![Signature::default(), Signature::default()]
+            TypedSignatures::unsigned(2)
         )
         .is_ok());
     }

@@ -1,0 +1,51 @@
+[package]
+name = "solana-typed-signature"
+description = "Solana typed transaction signatures (SIMD-0759)"
+documentation = "https://docs.rs/solana-typed-signature"
+version = "0.1.0"
+rust-version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+rustdoc-args = ["--cfg=docsrs"]
+
+[features]
+default = ["std"]
+frozen-abi = [
+    "solana-frozen-abi-macro/frozen-abi",
+    "solana-frozen-abi/frozen-abi",
+    "solana-signature/frozen-abi",
+    "stable-abi",
+]
+stable-abi = [
+    "solana-frozen-abi-macro/stable-abi",
+    "solana-frozen-abi/stable-abi",
+    "solana-signature/stable-abi",
+]
+std = []
+verify = ["solana-signature/verify"]
+
+[dependencies]
+bs58 = { workspace = true, features = ["alloc"] }
+bytemuck = { workspace = true }
+solana-address = { workspace = true, features = ["curve25519"] }
+solana-frozen-abi = { workspace = true, optional = true }
+solana-frozen-abi-macro = { workspace = true, optional = true }
+solana-hash = { workspace = true, features = ["copy", "decode"] }
+solana-sdk-ids = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
+solana-signature = { workspace = true, features = ["bytemuck"] }
+solana-signer = { workspace = true }
+
+[dev-dependencies]
+solana-keypair = { workspace = true }
+solana-typed-signature = { path = ".", features = ["verify"] }
+
+[lints]
+workspace = true

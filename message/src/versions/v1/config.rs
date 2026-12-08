@@ -23,6 +23,12 @@ pub struct TransactionConfig {
 
     /// Heap size in bytes. Must be multiple of 1024. `None` = 32KB.
     pub heap_size: Option<u32>,
+
+    /// Whether the transaction's signatures are typed (SIMD-0759).
+    ///
+    /// When set, each entry of the transaction's signature array is prefixed
+    /// with its signature scheme. The config value is reserved and always zero.
+    pub typed_signatures: bool,
 }
 
 impl TransactionConfig {
@@ -32,6 +38,7 @@ impl TransactionConfig {
             compute_unit_limit: None,
             loaded_accounts_data_size_limit: None,
             heap_size: None,
+            typed_signatures: false,
         }
     }
 
@@ -60,6 +67,13 @@ impl TransactionConfig {
         self
     }
 
+    /// Enables typed signatures (SIMD-0759).
+    #[must_use]
+    pub const fn with_typed_signatures(mut self) -> Self {
+        self.typed_signatures = true;
+        self
+    }
+
     /// Total size in bytes required to store the config values.
     pub const fn size(&self) -> usize {
         let mut size: usize = 0;
@@ -77,6 +91,10 @@ impl TransactionConfig {
         }
 
         if self.heap_size.is_some() {
+            size = size.saturating_add(size_of::<u32>());
+        }
+
+        if self.typed_signatures {
             size = size.saturating_add(size_of::<u32>());
         }
 
@@ -102,6 +120,10 @@ impl From<&TransactionConfig> for TransactionConfigMask {
 
         if config.heap_size.is_some() {
             mask |= Self::HEAP_SIZE;
+        }
+
+        if config.typed_signatures {
+            mask |= Self::TYPED_SIGNATURES;
         }
 
         TransactionConfigMask(mask)
@@ -143,11 +165,17 @@ impl TransactionConfigMask {
     /// Bit 4 (4 bytes as u32 LE).
     pub const HEAP_SIZE: u32 = 0b10000;
 
-    /// Mask of all known/supported bits (bits 0-4).
+    /// Mask for typed signatures (SIMD-0759).
+    ///
+    /// Bit 5 (4 reserved bytes, must be zero).
+    pub const TYPED_SIGNATURES: u32 = 0b100000;
+
+    /// Mask of all known/supported bits (bits 0-5).
     pub const KNOWN_BITS: u32 = Self::PRIORITY_FEE
         | Self::COMPUTE_UNIT_LIMIT
         | Self::LOADED_ACCOUNTS_DATA_SIZE
-        | Self::HEAP_SIZE;
+        | Self::HEAP_SIZE
+        | Self::TYPED_SIGNATURES;
 
     pub const fn new(mask: u32) -> Self {
         Self(mask)
@@ -182,6 +210,10 @@ impl TransactionConfigMask {
         (self.0 & Self::HEAP_SIZE) != 0
     }
 
+    pub const fn has_typed_signatures(&self) -> bool {
+        (self.0 & Self::TYPED_SIGNATURES) != 0
+    }
+
     /// Total size in bytes required to store the config values.
     pub const fn size_of_config(&self) -> usize {
         let mut size: usize = 0;
@@ -202,6 +234,10 @@ impl TransactionConfigMask {
             size = size.saturating_add(size_of::<u32>());
         }
 
+        if self.has_typed_signatures() {
+            size = size.saturating_add(size_of::<u32>());
+        }
+
         size
     }
 }
@@ -213,10 +249,10 @@ mod tests {
     #[test]
     fn has_unknown_bits_detects_unsupported_bits() {
         assert!(!TransactionConfigMask::new(0).has_unknown_bits());
-        assert!(!TransactionConfigMask::new(0b11111).has_unknown_bits());
-        assert!(TransactionConfigMask::new(0b100000).has_unknown_bits());
+        assert!(!TransactionConfigMask::new(0b111111).has_unknown_bits());
+        assert!(TransactionConfigMask::new(0b1000000).has_unknown_bits());
         assert!(TransactionConfigMask::new(0x80000000).has_unknown_bits());
-        assert!(TransactionConfigMask::new(0b111111).has_unknown_bits());
+        assert!(TransactionConfigMask::new(0b1111111).has_unknown_bits());
     }
 
     #[test]
@@ -237,15 +273,17 @@ mod tests {
 
     #[test]
     fn has_field_methods_check_individual_bits() {
-        let mask = TransactionConfigMask::new(0b11100);
+        let mask = TransactionConfigMask::new(0b111100);
         assert!(mask.has_compute_unit_limit());
         assert!(mask.has_loaded_accounts_data_size());
         assert!(mask.has_heap_size());
+        assert!(mask.has_typed_signatures());
 
         let mask = TransactionConfigMask::new(0);
         assert!(!mask.has_compute_unit_limit());
         assert!(!mask.has_loaded_accounts_data_size());
         assert!(!mask.has_heap_size());
+        assert!(!mask.has_typed_signatures());
     }
 
     #[test]
@@ -254,6 +292,8 @@ mod tests {
         assert_eq!(TransactionConfigMask::new(0b11).size_of_config(), 8);
         assert_eq!(TransactionConfigMask::new(0b100).size_of_config(), 4);
         assert_eq!(TransactionConfigMask::new(0b11111).size_of_config(), 20);
+        assert_eq!(TransactionConfigMask::new(0b100000).size_of_config(), 4);
+        assert_eq!(TransactionConfigMask::new(0b111111).size_of_config(), 24);
     }
 
     #[test]
@@ -267,11 +307,15 @@ mod tests {
         assert!(mask.has_compute_unit_limit());
         assert!(!mask.has_loaded_accounts_data_size());
         assert!(!mask.has_heap_size());
+        assert!(!mask.has_typed_signatures());
+
+        let mask = TransactionConfigMask::from(&TransactionConfig::empty().with_typed_signatures());
+        assert_eq!(mask.0, TransactionConfigMask::TYPED_SIGNATURES);
     }
 
     #[test]
     fn mask_invariants_hold_for_all_known_bit_patterns() {
-        for raw in 0u32..(1u32 << 5) {
+        for raw in 0u32..(1u32 << 6) {
             let mask = TransactionConfigMask::new(raw);
 
             assert!(!mask.has_unknown_bits());
@@ -293,6 +337,9 @@ mod tests {
             if mask.has_heap_size() {
                 expected_size += size_of::<u32>();
             }
+            if mask.has_typed_signatures() {
+                expected_size += size_of::<u32>();
+            }
             assert_eq!(mask.size_of_config(), expected_size);
         }
     }
@@ -303,8 +350,10 @@ mod tests {
             .with_priority_fee(1000)
             .with_compute_unit_limit(200_000)
             .with_loaded_accounts_data_size_limit(64 * 1024)
-            .with_heap_size(64 * 1024);
+            .with_heap_size(64 * 1024)
+            .with_typed_signatures();
 
+        assert!(config.typed_signatures);
         assert_eq!(config.priority_fee, Some(1000));
         assert_eq!(config.compute_unit_limit, Some(200_000));
         assert_eq!(config.loaded_accounts_data_size_limit, Some(64 * 1024));

@@ -1,38 +1,40 @@
 //! Defines a transaction which supports multiple versions of messages.
 
+#[cfg(feature = "serde")]
+use serde_derive::{Deserialize, Serialize};
 #[cfg(feature = "stable-abi")]
 use solana_frozen_abi_macro::{frozen_abi, AbiExample, StableAbi};
+#[cfg(feature = "blake3")]
+use solana_typed_signature::TransactionId;
 use {
     crate::Transaction,
-    alloc::{vec, vec::Vec},
+    alloc::vec::Vec,
     core::cmp::Ordering,
     solana_message::{inline_nonce::is_advance_nonce_instruction_data, VersionedMessage},
     solana_sanitize::SanitizeError,
     solana_sdk_ids::system_program,
     solana_signature::Signature,
+    solana_typed_signature::TypedSignatures,
 };
 #[cfg(feature = "wincode")]
 use {
     alloc::string::ToString,
     solana_signer::{signers::Signers, SignerError},
+    solana_typed_signature::TypedSigner,
 };
 #[cfg(feature = "wincode")]
 use {
     core::mem::MaybeUninit,
     solana_message::{v1::SIGNATURE_SIZE, MESSAGE_VERSION_PREFIX},
     solana_short_vec::ShortU16,
+    solana_typed_signature::{SignatureScheme, TypedSignature},
     wincode::{
         config::Config,
-        containers, context,
         io::{Reader, Writer},
+        len::SeqLen,
         ReadError, ReadResult, SchemaRead, SchemaReadContext, SchemaWrite, UninitBuilder,
         WriteResult,
     },
-};
-#[cfg(feature = "serde")]
-use {
-    serde_derive::{Deserialize, Serialize},
-    solana_short_vec as short_vec,
 };
 
 pub mod sanitized;
@@ -69,7 +71,7 @@ impl TransactionVersion {
     feature = "stable-abi",
     derive(AbiExample, StableAbi),
     frozen_abi(
-        abi_digest = "DFvqfzN7BvZXod7qDFqR2g3Qo6fXvHNtghaxyAgmuhJX",
+        abi_digest = "6bdMsX2Lhj6pQBSex8emqqmgdXaLbUP51JAE44awZoQf",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
@@ -79,12 +81,8 @@ impl TransactionVersion {
 #[derive(Debug, PartialEq, Default, Eq, Clone)]
 pub struct VersionedTransaction {
     /// List of signatures
-    #[cfg_attr(feature = "serde", serde(with = "short_vec"))]
-    #[cfg_attr(
-        feature = "wincode",
-        wincode(with = "containers::Vec<Signature, ShortU16>")
-    )]
-    pub signatures: Vec<Signature>,
+    #[cfg_attr(feature = "serde", serde(with = "ed25519_short_vec"))]
+    pub signatures: TypedSignatures,
     /// Message to sign.
     pub message: VersionedMessage,
 }
@@ -102,6 +100,8 @@ pub struct VersionedTransaction {
 //     count fits in a single prefix byte, so the derived sampling is reused.
 //   * V1 writes signatures as a fixed-length array sized by the header, so the
 //     signature count must equal `num_required_signatures`.
+//   * Only v1 messages with typed signatures enabled may carry non-Ed25519
+//     signatures.
 #[cfg(feature = "stable-abi")]
 impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
     for solana_frozen_abi::rand::distr::StandardUniform
@@ -140,7 +140,7 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
                     recent_blockhash: StableAbi::random(rng),
                     instructions: <Vec<CompiledInstruction> as StableAbi>::random(rng),
                 }),
-                <Vec<Signature> as StableAbi>::random(rng),
+                TypedSignatures::from(<Vec<Signature> as StableAbi>::random(rng)),
             ),
             1 => (
                 VersionedMessage::V0(v0::Message {
@@ -151,12 +151,13 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
                     address_table_lookups:
                         <Vec<v0::MessageAddressTableLookup> as StableAbi>::random(rng),
                 }),
-                <Vec<Signature> as StableAbi>::random(rng),
+                TypedSignatures::from(<Vec<Signature> as StableAbi>::random(rng)),
             ),
             2 => {
                 let signatures = (0..header.num_required_signatures)
                     .map(|_| Signature::random(rng))
-                    .collect();
+                    .collect::<Vec<_>>()
+                    .into();
                 (
                     VersionedMessage::V1(v1::Message {
                         header,
@@ -181,20 +182,61 @@ impl solana_frozen_abi::rand::prelude::Distribution<VersionedTransaction>
 impl From<Transaction> for VersionedTransaction {
     fn from(transaction: Transaction) -> Self {
         Self {
-            signatures: transaction.signatures,
+            signatures: transaction.signatures.into(),
             message: VersionedMessage::Legacy(transaction.message),
         }
     }
 }
 
+/// Returns true if the message allows typed (non-Ed25519) signatures.
+pub(crate) fn allows_typed_signatures(message: &VersionedMessage) -> bool {
+    matches!(message, VersionedMessage::V1(message) if message.config.typed_signatures)
+}
+
+/// Serializes signatures as a `short_vec` of Ed25519 signatures, as in legacy
+/// and v0 transactions. Typed signatures are only representable in the v1 wire
+/// format.
+#[cfg(feature = "serde")]
+mod ed25519_short_vec {
+    use {
+        alloc::vec::Vec,
+        serde::{de::Deserializer, ser::Error, Serializer},
+        solana_short_vec as short_vec,
+        solana_signature::Signature,
+        solana_typed_signature::TypedSignatures,
+    };
+
+    pub fn serialize<S: Serializer>(
+        signatures: &TypedSignatures,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let signatures = signatures
+            .iter()
+            .map(|signature| {
+                signature
+                    .as_ed25519()
+                    .copied()
+                    .ok_or_else(|| S::Error::custom("typed signatures are not serde-serializable"))
+            })
+            .collect::<Result<Vec<Signature>, _>>()?;
+        short_vec::serialize(&signatures, serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<TypedSignatures, D::Error> {
+        let signatures: Vec<Signature> = short_vec::deserialize(deserializer)?;
+        Ok(signatures.into())
+    }
+}
+
 impl VersionedTransaction {
-    /// Creates an unsigned transaction with [`Signature::default`] for each required signer.
+    /// Creates an unsigned transaction with [`solana_signature::Signature::default`] for each required signer.
     pub fn new_unsigned(message: VersionedMessage) -> Self {
         Self {
-            signatures: vec![
-                Signature::default();
-                usize::from(message.header().num_required_signatures)
-            ],
+            signatures: TypedSignatures::unsigned(usize::from(
+                message.header().num_required_signatures,
+            )),
             message,
         }
     }
@@ -208,7 +250,7 @@ impl VersionedTransaction {
             && self
                 .signatures
                 .iter()
-                .all(|signature| *signature != Signature::default())
+                .all(|signature| signature != Signature::default())
     }
 
     /// Signs the transaction with a subset of its required signers.
@@ -259,7 +301,7 @@ impl VersionedTransaction {
 
         if recent_blockhash != *self.message.recent_blockhash() {
             self.message.set_recent_blockhash(recent_blockhash);
-            self.signatures.fill(Signature::default());
+            self.signatures = TypedSignatures::unsigned(self.signatures.len());
         }
 
         let signatures = keypairs.try_sign_message(&self.message.serialize())?;
@@ -267,7 +309,7 @@ impl VersionedTransaction {
             return Err(SignerError::InvalidInput("invalid keypairs".to_string()));
         }
         for (position, signature) in positions.into_iter().zip(signatures) {
-            self.signatures[position] = signature;
+            self.signatures.set(position, (&signature).into());
         }
         Ok(())
     }
@@ -311,15 +353,73 @@ impl VersionedTransaction {
             .collect::<Result<_, SignerError>>()?;
 
         let unordered_signatures = keypairs.try_sign_message(&message_data)?;
-        let signatures: Vec<Signature> = signature_indexes
+        let signatures = signature_indexes
             .into_iter()
             .map(|index| {
                 unordered_signatures
                     .get(index)
-                    .copied()
                     .ok_or_else(|| SignerError::InvalidInput("invalid keypairs".to_string()))
             })
-            .collect::<Result<_, SignerError>>()?;
+            .collect::<Result<TypedSignatures, SignerError>>()?;
+
+        Ok(Self {
+            signatures,
+            message,
+        })
+    }
+
+    /// Signs a versioned message with typed signers and if successful, returns
+    /// a signed transaction.
+    ///
+    /// Signers may be supplied in any order. Any [`Signer`] is a
+    /// [`TypedSigner`] producing Ed25519 signatures, so Ed25519 and typed
+    /// signers can be mixed. Signers other than Ed25519 require a v1 message
+    /// with typed signatures enabled.
+    ///
+    /// [`Signer`]: solana_signer::Signer
+    #[cfg(feature = "wincode")]
+    pub fn try_new_typed(
+        message: VersionedMessage,
+        signers: &[&dyn TypedSigner],
+    ) -> Result<Self, SignerError> {
+        if let VersionedMessage::V1(v1_message) = &message {
+            v1_message
+                .validate()
+                .map_err(|_| SignerError::InvalidInput("invalid message".to_string()))?;
+        }
+        let num_required_signatures = usize::from(message.header().num_required_signatures);
+        let expected_signer_keys = message
+            .static_account_keys()
+            .get(..num_required_signatures)
+            .ok_or_else(|| SignerError::InvalidInput("invalid message".to_string()))?;
+
+        match signers.len().cmp(&expected_signer_keys.len()) {
+            Ordering::Greater => Err(SignerError::TooManySigners),
+            Ordering::Less => Err(SignerError::NotEnoughSigners),
+            Ordering::Equal => Ok(()),
+        }?;
+
+        let signer_keys = signers
+            .iter()
+            .map(|signer| signer.try_address())
+            .collect::<Result<Vec<_>, _>>()?;
+        let message_data = message.serialize();
+        let mut signatures = TypedSignatures::new();
+        for signer_key in expected_signer_keys {
+            let index = signer_keys
+                .iter()
+                .position(|key| key == signer_key)
+                .ok_or(SignerError::KeypairPubkeyMismatch)?;
+            signers[index].try_sign_typed(&message_data, &mut signatures)?;
+        }
+
+        if !allows_typed_signatures(&message)
+            && signatures.iter().any(|signature| !signature.is_ed25519())
+        {
+            return Err(SignerError::InvalidInput(
+                "typed signatures are not enabled for this message".to_string(),
+            ));
+        }
 
         Ok(Self {
             signatures,
@@ -338,7 +438,20 @@ impl VersionedTransaction {
             usize::from(self.message.header().num_required_signatures),
             self.message.static_account_keys().len(),
             self.signatures.len(),
-        )
+        )?;
+        Self::sanitize_signature_schemes(allows_typed_signatures(&self.message), &self.signatures)
+    }
+
+    /// Signatures other than Ed25519 are only valid in v1 messages with typed
+    /// signatures enabled.
+    pub(crate) fn sanitize_signature_schemes(
+        allows_typed_signatures: bool,
+        signatures: &TypedSignatures,
+    ) -> Result<(), SanitizeError> {
+        if !allows_typed_signatures && signatures.iter().any(|signature| !signature.is_ed25519()) {
+            return Err(SanitizeError::InvalidValue);
+        }
+        Ok(())
     }
 
     pub(crate) fn sanitize_signatures_inner(
@@ -370,15 +483,52 @@ impl VersionedTransaction {
         }
     }
 
-    /// Returns a legacy transaction if the transaction message is legacy.
+    /// Returns a legacy transaction if the transaction message is legacy and
+    /// every signature is Ed25519.
     pub fn into_legacy_transaction(self) -> Option<Transaction> {
         match self.message {
             VersionedMessage::Legacy(message) => Some(Transaction {
-                signatures: self.signatures,
+                signatures: self
+                    .signatures
+                    .iter()
+                    .map(|signature| signature.as_ed25519().copied())
+                    .collect::<Option<_>>()?,
                 message,
             }),
             _ => None,
         }
+    }
+
+    /// Returns the signatures as Ed25519 signatures, or `None` if any uses
+    /// another scheme.
+    ///
+    /// Transactions without typed signatures enabled only have Ed25519
+    /// signatures.
+    pub fn ed25519_signatures(&self) -> Option<Vec<solana_signature::Signature>> {
+        self.signatures
+            .iter()
+            .map(|signature| signature.as_ed25519().copied())
+            .collect()
+    }
+
+    /// Returns the transaction's identifier ([SIMD-0759]), or `None` if it has
+    /// no signatures.
+    ///
+    /// Transactions with typed signatures enabled are identified by their
+    /// message hash. All other transactions are identified by their first
+    /// signature.
+    ///
+    /// [SIMD-0759]: https://github.com/solana-foundation/solana-improvement-documents/pull/759
+    #[cfg(feature = "blake3")]
+    pub fn id(&self) -> Option<TransactionId> {
+        if allows_typed_signatures(&self.message) {
+            return Some(TransactionId::MessageHash(self.message.hash()));
+        }
+        self.signatures
+            .first()?
+            .as_ed25519()
+            .copied()
+            .map(TransactionId::Signature)
     }
 
     #[cfg(feature = "verify")]
@@ -388,7 +538,7 @@ impl VersionedTransaction {
     ) -> solana_transaction_error::TransactionResult<solana_hash::Hash> {
         self.sanitize()?;
         let message_bytes = self.message.serialize();
-        crate::verify_signatures(
+        crate::verify_typed_signatures(
             &self.signatures,
             self.message.static_account_keys(),
             &message_bytes,
@@ -413,6 +563,39 @@ impl VersionedTransaction {
     }
 }
 
+/// Yields each signature as Ed25519, or an error for any typed signature.
+#[cfg(feature = "wincode")]
+fn checked_ed25519_signatures(
+    signatures: &TypedSignatures,
+) -> impl Iterator<Item = WriteResult<&Signature>> {
+    signatures.iter().map(|signature| {
+        signature.as_ed25519().ok_or(wincode::WriteError::Custom(
+            "typed signatures require a v1 message with typed signatures enabled",
+        ))
+    })
+}
+
+/// Returns the number of signatures, which must all be Ed25519.
+#[cfg(feature = "wincode")]
+fn num_ed25519_signatures(signatures: &TypedSignatures) -> WriteResult<usize> {
+    for signature in checked_ed25519_signatures(signatures) {
+        signature?;
+    }
+    Ok(signatures.len())
+}
+
+/// Writes signatures that must all be Ed25519 as packed 64-byte arrays.
+#[cfg(feature = "wincode")]
+fn write_ed25519_signatures(
+    mut writer: impl Writer,
+    signatures: &TypedSignatures,
+) -> WriteResult<()> {
+    for signature in checked_ed25519_signatures(signatures) {
+        writer.write(signature?.as_ref())?;
+    }
+    Ok(())
+}
+
 #[cfg(feature = "wincode")]
 unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
     type Src = Self;
@@ -422,18 +605,23 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
     fn size_of(src: &Self::Src) -> WriteResult<usize> {
         match src.message {
             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {
-                Ok(
-                    <containers::Vec<Signature, ShortU16> as SchemaWrite<C>>::size_of(
-                        &src.signatures,
-                    )? + <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?,
-                )
+                let num_signatures = num_ed25519_signatures(&src.signatures)?;
+                Ok(<ShortU16 as SeqLen<C>>::write_bytes_needed(num_signatures)?
+                    + num_signatures * SIGNATURE_SIZE
+                    + <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?)
             }
-            VersionedMessage::V1(_) => Ok(
-                // V1 transasction signatures are written as a fixed length array
-                // without a length prefix.
-                <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?
-                    + src.signatures.len() * SIGNATURE_SIZE,
-            ),
+            VersionedMessage::V1(ref message) => {
+                let message_size = <VersionedMessage as SchemaWrite<C>>::size_of(&src.message)?;
+                if message.config.typed_signatures {
+                    // Signatures are stored exactly as serialized: each prefixed
+                    // with its scheme.
+                    Ok(message_size + src.signatures.as_bytes().len())
+                } else {
+                    // V1 transasction signatures are written as a fixed length array
+                    // without a length prefix.
+                    Ok(message_size + num_ed25519_signatures(&src.signatures)? * SIGNATURE_SIZE)
+                }
+            }
         }
     }
 
@@ -442,22 +630,53 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedTransaction {
         match src.message {
             VersionedMessage::Legacy(_) | VersionedMessage::V0(_) => {
                 // `signatures` are written with `ShortU16Len` length prefix.
-                <containers::Vec<Signature, ShortU16> as SchemaWrite<C>>::write(
-                    &mut writer,
-                    &src.signatures,
-                )?;
+                <ShortU16 as SeqLen<C>>::write(&mut writer, src.signatures.len())?;
+                write_ed25519_signatures(&mut writer, &src.signatures)?;
                 <VersionedMessage as SchemaWrite<C>>::write(writer, &src.message)
             }
-            VersionedMessage::V1(_) => {
+            VersionedMessage::V1(ref message) => {
                 <VersionedMessage as SchemaWrite<C>>::write(&mut writer, &src.message)?;
-                unsafe {
-                    writer
-                        .write_slice_t(&src.signatures)
-                        .map_err(wincode::WriteError::Io)
+                if message.config.typed_signatures {
+                    writer.write(src.signatures.as_bytes())?;
+                    Ok(())
+                } else {
+                    write_ed25519_signatures(writer, &src.signatures)
                 }
             }
         }
     }
+}
+
+/// Reads packed Ed25519 signatures.
+#[cfg(feature = "wincode")]
+fn read_ed25519_signatures<'de>(
+    mut reader: impl Reader<'de>,
+    num_signatures: usize,
+) -> ReadResult<TypedSignatures> {
+    let mut signatures = TypedSignatures::new();
+    for _ in 0..num_signatures {
+        signatures.push_ed25519(&Signature::from(reader.take_array::<SIGNATURE_SIZE>()?));
+    }
+    Ok(signatures)
+}
+
+/// Reads scheme-prefixed signatures from a v1 transaction with typed
+/// signatures enabled.
+#[cfg(feature = "wincode")]
+fn read_typed_signatures<'de>(
+    mut reader: impl Reader<'de>,
+    num_signatures: usize,
+) -> ReadResult<TypedSignatures> {
+    let mut signatures = TypedSignatures::new();
+    for _ in 0..num_signatures {
+        let scheme = SignatureScheme::try_from(reader.take_byte()?)
+            .map_err(|_| wincode::error::invalid_value("invalid signature scheme"))?;
+        let data = reader.take_scoped(scheme.data_len())?;
+        let signature = TypedSignature::new(scheme, data)
+            .map_err(|_| wincode::error::invalid_value("invalid typed signature length"))?;
+        signatures.push(signature);
+    }
+    Ok(signatures)
 }
 
 #[cfg(feature = "wincode")]
@@ -481,11 +700,8 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
         if discriminator & MESSAGE_VERSION_PREFIX == 0 {
             // Legacy or V0 transaction
 
-            let signatures = <Vec<Signature> as SchemaReadContext<C, _>>::get_with_context(
-                // Here `discriminator < 0x80`, so it is a canonical one-byte `ShortU16`.
-                context::Len(discriminator as usize),
-                reader.by_ref(),
-            )?;
+            // Here `discriminator < 0x80`, so it is a canonical one-byte `ShortU16`.
+            let signatures = read_ed25519_signatures(reader.by_ref(), discriminator as usize)?;
             let message = <VersionedMessage as SchemaRead<C>>::get(reader)?;
 
             // validate that we got either a legacy or V0 message
@@ -511,15 +727,16 @@ unsafe impl<'de, C: Config> SchemaRead<'de, C> for VersionedTransaction {
             )?;
 
             // validate that we got a V1 message
-            if !matches!(message, VersionedMessage::V1(_)) {
+            let VersionedMessage::V1(ref v1_message) = message else {
                 return Err(ReadError::Custom("invalid message version"));
-            }
+            };
 
             let num_signatures = message.header().num_required_signatures as usize;
-            let signatures = <Vec<Signature> as SchemaReadContext<C, _>>::get_with_context(
-                context::Len(num_signatures),
-                reader,
-            )?;
+            let signatures = if v1_message.config.typed_signatures {
+                read_typed_signatures(reader, num_signatures)?
+            } else {
+                read_ed25519_signatures(reader, num_signatures)?
+            };
 
             dst.write(Self {
                 signatures,
@@ -597,9 +814,9 @@ mod tests {
         assert!(!tx.is_signed());
         tx.try_partial_sign(&[&signer], blockhash).unwrap();
         assert_eq!(*tx.message.recent_blockhash(), blockhash);
-        assert_eq!(tx.signatures[0], Signature::default());
+        assert_eq!(tx.signatures.get(0).unwrap(), Signature::default());
         assert_eq!(
-            tx.signatures[1],
+            tx.signatures.get(1).unwrap(),
             signer.sign_message(&tx.message.serialize())
         );
         assert!(!tx.is_signed());
@@ -623,7 +840,7 @@ mod tests {
         let new_blockhash = Hash::new_unique();
         tx.try_partial_sign(&[&payer], new_blockhash).unwrap();
         assert_eq!(*tx.message.recent_blockhash(), new_blockhash);
-        assert_eq!(tx.signatures[1], Signature::default());
+        assert_eq!(tx.signatures.get(1).unwrap(), Signature::default());
         assert!(!tx.is_signed());
         tx.try_partial_sign(&[&signer], new_blockhash).unwrap();
         assert!(tx.is_signed());
@@ -667,12 +884,12 @@ mod tests {
             .unwrap();
         assert!(!tx.is_signed());
 
-        tx.signatures.pop();
+        tx.signatures.truncate(1);
         assert_eq!(
             tx.try_partial_sign(&[&payer], Hash::default()),
             Err(SignerError::InvalidInput("invalid signatures".to_string()))
         );
-        tx.signatures = vec![Signature::default(); 3];
+        tx.signatures = TypedSignatures::unsigned(3);
         assert_eq!(
             tx.try_partial_sign(&[&payer], Hash::default()),
             Err(SignerError::InvalidInput("invalid signatures".to_string()))
@@ -697,11 +914,11 @@ mod tests {
         tx.message = signing_message(0, Pubkey::new_unique(), Pubkey::new_unique());
         assert!(!tx.is_signed());
         let signature = Keypair::new().sign_message(&[]);
-        tx.signatures = vec![signature];
+        tx.signatures = vec![signature].into();
         assert!(!tx.is_signed());
-        tx.signatures = vec![signature; 2];
+        tx.signatures = vec![signature; 2].into();
         assert!(tx.is_signed());
-        tx.signatures.push(signature);
+        tx.signatures.push_ed25519(&signature);
         assert!(!tx.is_signed());
     }
 
@@ -808,7 +1025,7 @@ mod tests {
         let mut tx_with_extra_signature = tx.clone();
         tx_with_extra_signature
             .signatures
-            .push(Signature::default());
+            .push_ed25519(&Signature::default());
         assert_eq!(
             tx_with_extra_signature.verify_and_hash_message(),
             Err(solana_transaction_error::TransactionError::SanitizeFailure)
@@ -824,7 +1041,9 @@ mod tests {
         );
 
         let mut tx_with_invalid_signature = tx;
-        tx_with_invalid_signature.signatures[0] = Signature::default();
+        tx_with_invalid_signature
+            .signatures
+            .set(0, (&Signature::default()).into());
         assert_eq!(
             tx_with_invalid_signature.verify_and_hash_message(),
             Err(solana_transaction_error::TransactionError::SignatureFailure)
@@ -855,7 +1074,7 @@ mod tests {
     fn tx_uses_nonce_empty_ix_fail() {
         let tx = VersionedTransaction {
             message: VersionedMessage::V0(MessageV0::default()),
-            signatures: vec![],
+            signatures: TypedSignatures::new(),
         };
         assert!(!tx.uses_durable_nonce());
     }
@@ -948,7 +1167,7 @@ mod tests {
             ..Message::default()
         };
         let tx = VersionedTransaction {
-            signatures: vec![Signature::default(); 13],
+            signatures: TypedSignatures::unsigned(13),
             message: VersionedMessage::V1(message),
         };
 
@@ -977,7 +1196,7 @@ mod tests {
         #[derive(Debug, PartialEq, Default, Eq, Clone)]
         struct BincodeVersionedTransaction {
             /// List of signatures
-            #[cfg_attr(feature = "serde", serde(with = "short_vec"))]
+            #[cfg_attr(feature = "serde", serde(with = "solana_short_vec"))]
             pub signatures: Vec<Signature>,
             /// Message to sign.
             pub message: VersionedMessage,
@@ -1086,7 +1305,7 @@ mod tests {
                     (
                         VersionedTransaction {
                             message: message.clone(),
-                            signatures: signatures.clone(),
+                            signatures: signatures.iter().collect(),
                         },
                         BincodeVersionedTransaction {
                             message: message.clone(),
@@ -1106,7 +1325,7 @@ mod tests {
             let wincode_deserialized: VersionedTransaction = wincode::deserialize(&wincode_serialized).unwrap();
 
             assert_eq!(&bincode_deserialized.message, &wincode_deserialized.message);
-            assert_eq!(&bincode_deserialized.signatures, &wincode_deserialized.signatures);
+            assert_eq!(&wincode_deserialized.signatures, &bincode_deserialized.signatures);
 
             assert_eq!(wincode_deserialized, tx.0);
         });
@@ -1155,7 +1374,7 @@ mod tests {
 
         let v1_tx = VersionedTransaction {
             message: VersionedMessage::V1(message),
-            signatures: vec![Signature::default()],
+            signatures: TypedSignatures::unsigned(1),
         };
 
         let serialized = wincode::serialize(&v1_tx).unwrap();
@@ -1204,6 +1423,294 @@ mod tests {
             assert_eq!(msg, "invalid message version");
         } else {
             panic!("Deserialization should not succeed with a V1 message in Legacy/V0 format")
+        }
+    }
+
+    mod typed_signatures {
+        use {
+            super::*,
+            solana_typed_signature::{SignatureScheme, TransactionId},
+        };
+
+        /// A v1 transfer with typed signatures enabled, paid for by one signer
+        /// and co-signed by another.
+        fn typed_transaction() -> (Keypair, Keypair, VersionedTransaction) {
+            let fee_payer = Keypair::new();
+            let cosigner = Keypair::new();
+            let instruction = Instruction::new_with_bytes(
+                solana_sdk_ids::system_program::ID,
+                &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+                vec![
+                    AccountMeta::new(fee_payer.pubkey(), true),
+                    AccountMeta::new(cosigner.pubkey(), true),
+                ],
+            );
+            let message = VersionedMessage::V1(
+                Message::try_compile_with_config(
+                    &fee_payer.pubkey(),
+                    &[instruction],
+                    Hash::new_unique(),
+                    TransactionConfig::empty().with_typed_signatures(),
+                )
+                .unwrap(),
+            );
+            let tx =
+                VersionedTransaction::try_new_typed(message, &[&cosigner, &fee_payer]).unwrap();
+            (fee_payer, cosigner, tx)
+        }
+
+        #[test]
+        fn try_new_typed_signs_in_message_order() {
+            let (fee_payer, cosigner, tx) = typed_transaction();
+            let message = tx.message.serialize();
+            assert_eq!(
+                tx.signatures,
+                vec![
+                    fee_payer.sign_message(&message),
+                    cosigner.sign_message(&message),
+                ]
+            );
+            assert!(tx.sanitize().is_ok());
+            assert!(tx.is_signed());
+            assert!(tx.verify_and_hash_message().is_ok());
+        }
+
+        #[test]
+        fn wire_layout_and_round_trip() {
+            let (_, _, tx) = typed_transaction();
+            let serialized = wincode::serialize(&tx).unwrap();
+            let message_bytes = tx.message.serialize();
+
+            // Each signature is prefixed with its scheme.
+            let mut expected = message_bytes;
+            for signature in &tx.signatures {
+                expected.push(SignatureScheme::Ed25519 as u8);
+                expected.extend_from_slice(signature.as_ed25519().unwrap().as_ref());
+            }
+            assert_eq!(serialized, expected);
+            assert_eq!(
+                wincode::serialized_size(&tx).unwrap(),
+                expected.len() as u64
+            );
+
+            let deserialized: VersionedTransaction = wincode::deserialize(&serialized).unwrap();
+            assert_eq!(deserialized, tx);
+            assert!(deserialized.verify_and_hash_message().is_ok());
+        }
+
+        #[test]
+        fn ed25519_signatures_returns_plain_signatures() {
+            let (fee_payer, cosigner, tx) = typed_transaction();
+            let message = tx.message.serialize();
+            assert_eq!(
+                tx.ed25519_signatures(),
+                Some(vec![
+                    fee_payer.sign_message(&message),
+                    cosigner.sign_message(&message),
+                ])
+            );
+            assert_eq!(
+                tx.signatures.get(0).unwrap().to_string(),
+                fee_payer.sign_message(&message).to_string()
+            );
+        }
+
+        #[test]
+        fn verification_fails_on_tampering() {
+            let (_, _, tx) = typed_transaction();
+
+            let mut tampered = tx.clone();
+            let mut bytes = *tampered
+                .signatures
+                .get(0)
+                .unwrap()
+                .as_ed25519()
+                .unwrap()
+                .as_array();
+            bytes[0] ^= 1;
+            tampered.signatures.set(0, (&Signature::from(bytes)).into());
+            assert!(tampered.verify_and_hash_message().is_err());
+
+            let mut other_message = tx;
+            other_message
+                .message
+                .set_recent_blockhash(Hash::new_unique());
+            assert!(other_message.verify_and_hash_message().is_err());
+        }
+
+        #[test]
+        fn deserialize_rejects_malformed_typed_signatures() {
+            let (_, _, tx) = typed_transaction();
+            let serialized = wincode::serialize(&tx).unwrap();
+            let offset = tx.message.serialize().len();
+
+            let mut unknown_scheme = serialized.clone();
+            unknown_scheme[offset] = 0xff;
+            assert!(wincode::deserialize::<VersionedTransaction>(&unknown_scheme).is_err());
+
+            let truncated = &serialized[..serialized.len() - 1];
+            assert!(wincode::deserialize::<VersionedTransaction>(truncated).is_err());
+        }
+
+        /// Without typed signatures, transactions serialize exactly as before:
+        /// a `ShortU16` count and packed signatures ahead of a legacy or v0
+        /// message, and packed signatures after a v1 message.
+        #[test]
+        fn ed25519_only_layouts_are_unchanged() {
+            let payer = Keypair::new();
+            let cosigner = Keypair::new();
+            let instruction = Instruction::new_with_bytes(
+                solana_sdk_ids::system_program::ID,
+                &[2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
+                vec![
+                    AccountMeta::new(payer.pubkey(), true),
+                    AccountMeta::new(cosigner.pubkey(), true),
+                ],
+            );
+            let blockhash = Hash::new_unique();
+            let messages = [
+                VersionedMessage::Legacy(LegacyMessage::new_with_blockhash(
+                    core::slice::from_ref(&instruction),
+                    Some(&payer.pubkey()),
+                    &blockhash,
+                )),
+                VersionedMessage::V0(
+                    solana_message::v0::Message::try_compile(
+                        &payer.pubkey(),
+                        core::slice::from_ref(&instruction),
+                        &[],
+                        blockhash,
+                    )
+                    .unwrap(),
+                ),
+                VersionedMessage::V1(
+                    Message::try_compile_with_config(
+                        &payer.pubkey(),
+                        &[instruction],
+                        blockhash,
+                        TransactionConfig::empty(),
+                    )
+                    .unwrap(),
+                ),
+            ];
+
+            for message in messages {
+                let tx = VersionedTransaction::try_new(message, &[&payer, &cosigner]).unwrap();
+                let message_bytes = tx.message.serialize();
+                let signature_bytes: Vec<u8> = tx
+                    .signatures
+                    .iter()
+                    .flat_map(|signature| signature.as_ed25519().unwrap().as_ref().to_vec())
+                    .collect();
+                let expected = match tx.message {
+                    VersionedMessage::V1(_) => [message_bytes, signature_bytes].concat(),
+                    _ => [vec![2], signature_bytes, message_bytes].concat(),
+                };
+
+                let serialized = wincode::serialize(&tx).unwrap();
+                assert_eq!(serialized, expected);
+                assert_eq!(
+                    wincode::serialized_size(&tx).unwrap(),
+                    expected.len() as u64
+                );
+                assert_eq!(
+                    wincode::deserialize::<VersionedTransaction>(&serialized).unwrap(),
+                    tx
+                );
+                assert!(tx.verify_and_hash_message().is_ok());
+            }
+        }
+
+        #[test]
+        fn sanitized_transaction_verifies_typed_signatures() {
+            use {
+                crate::sanitized::{MessageHash, SanitizedTransaction},
+                solana_message::SimpleAddressLoader,
+                std::collections::HashSet,
+            };
+
+            let (fee_payer, _, tx) = typed_transaction();
+            let sanitized = SanitizedTransaction::try_create(
+                tx,
+                MessageHash::Compute,
+                SimpleAddressLoader::Disabled,
+                &HashSet::default(),
+            )
+            .unwrap();
+            assert_eq!(sanitized.message().fee_payer(), &fee_payer.pubkey());
+            assert!(sanitized.verify().is_ok());
+        }
+
+        /// Asserts that every transaction type agrees on `expected` as the ID.
+        fn assert_id(tx: VersionedTransaction, expected: TransactionId) {
+            use {
+                crate::{
+                    sanitized::{MessageHash, SanitizedTransaction},
+                    versioned::sanitized::SanitizedVersionedTransaction,
+                },
+                solana_message::SimpleAddressLoader,
+                std::collections::HashSet,
+            };
+
+            assert_eq!(tx.id(), Some(expected));
+            assert_eq!(
+                SanitizedVersionedTransaction::try_from(tx.clone())
+                    .unwrap()
+                    .id(),
+                expected
+            );
+            let sanitized = SanitizedTransaction::try_create(
+                tx,
+                MessageHash::Compute,
+                SimpleAddressLoader::Disabled,
+                &HashSet::default(),
+            )
+            .unwrap();
+            assert_eq!(sanitized.id(), expected);
+        }
+
+        #[test]
+        fn typed_transactions_are_identified_by_message_hash() {
+            let (_, _, tx) = typed_transaction();
+            let expected = TransactionId::MessageHash(tx.message.hash());
+            assert_ne!(
+                Some(expected),
+                tx.signatures
+                    .get(0)
+                    .unwrap()
+                    .as_ed25519()
+                    .copied()
+                    .map(TransactionId::Signature)
+            );
+            assert_id(tx, expected);
+        }
+
+        #[test]
+        fn other_transactions_are_identified_by_first_signature() {
+            let payer = Keypair::new();
+            let blockhash = Hash::new_unique();
+            for message in [
+                VersionedMessage::Legacy(LegacyMessage::new_with_blockhash(
+                    &[],
+                    Some(&payer.pubkey()),
+                    &blockhash,
+                )),
+                VersionedMessage::V1(
+                    Message::try_compile_with_config(
+                        &payer.pubkey(),
+                        &[],
+                        blockhash,
+                        TransactionConfig::empty(),
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let tx = VersionedTransaction::try_new(message, &[&payer]).unwrap();
+                let expected =
+                    TransactionId::Signature(*tx.signatures.get(0).unwrap().as_ed25519().unwrap());
+                assert_id(tx, expected);
+            }
+            assert_eq!(VersionedTransaction::default().id(), None);
         }
     }
 }
