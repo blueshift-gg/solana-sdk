@@ -1,0 +1,31 @@
+[package]
+name = "solana-ml-dsa-keypair"
+description = "Seed-derived ML-DSA-44 keypair for Solana typed transaction signers (SIMD-0759)"
+documentation = "https://docs.rs/solana-ml-dsa-keypair"
+version = "0.1.0"
+rust-version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]
+all-features = true
+rustdoc-args = ["--cfg=docsrs"]
+
+[dependencies]
+fips204 = { workspace = true }
+getrandom = { workspace = true }
+solana-address = { workspace = true }
+solana-sha256-hasher = { workspace = true, features = ["sha2"] }
+solana-signer = { workspace = true }
+solana-typed-signature = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+solana-typed-signature = { workspace = true, features = ["verify"] }
+
+[lints]
+workspace = true
