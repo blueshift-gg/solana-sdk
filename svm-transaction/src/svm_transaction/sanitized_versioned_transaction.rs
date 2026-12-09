@@ -1,14 +1,17 @@
 use {
-    crate::svm_transaction::SVMStaticTransaction, solana_signature::Signature,
+    crate::svm_transaction::SVMStaticTransaction,
     solana_transaction::versioned::sanitized::SanitizedVersionedTransaction,
+    solana_typed_signature::TypedSignature,
 };
 
 impl SVMStaticTransaction for SanitizedVersionedTransaction {
-    fn signature(&self) -> &Signature {
-        &SanitizedVersionedTransaction::signatures(self)[0]
+    fn signature(&self) -> TypedSignature<'_> {
+        SanitizedVersionedTransaction::signatures(self)
+            .first()
+            .expect("sanitized transactions have at least one signature")
     }
 
-    fn signatures(&self) -> &[Signature] {
-        SanitizedVersionedTransaction::signatures(self)
+    fn signatures_iter(&self) -> impl Iterator<Item = TypedSignature<'_>> {
+        SanitizedVersionedTransaction::signatures(self).iter()
     }
 }
