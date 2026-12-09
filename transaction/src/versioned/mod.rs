@@ -67,6 +67,13 @@ impl TransactionVersion {
 
 // NOTE: Serialization-related changes must be paired with the direct read at sigverify.
 /// An atomic transaction
+///
+/// Transactions received from the network should be deserialized with
+/// `wincode::deserialize_exact`, which rejects trailing bytes: a transaction
+/// with typed signatures enabled must end exactly at the end of its last
+/// signature ([SIMD-0759]).
+///
+/// [SIMD-0759]: https://github.com/solana-foundation/solana-improvement-documents/pull/759
 #[cfg_attr(
     feature = "stable-abi",
     derive(AbiExample, StableAbi),
@@ -334,6 +341,81 @@ impl VersionedTransaction {
         }
         for (position, signature) in positions.into_iter().zip(signatures) {
             self.signatures.set(position, (&signature).into());
+        }
+        Ok(())
+    }
+
+    /// Signs the transaction with a subset of its required typed signers.
+    ///
+    /// Behaves as [`Self::try_partial_sign`], except that any [`TypedSigner`]
+    /// may sign, so Ed25519 and typed signers can sign in separate calls.
+    /// Signers other than Ed25519 require a v1 message with typed signatures
+    /// enabled. Every signer signs before the transaction is modified, so the
+    /// transaction is unchanged if any of them fails.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::try_partial_sign`], and [`SignerError::InvalidInput`] if
+    /// a signature other than Ed25519 is produced for a message without typed
+    /// signatures enabled.
+    #[cfg(feature = "wincode")]
+    pub fn try_partial_sign_typed(
+        &mut self,
+        signers: &[&dyn TypedSigner],
+        recent_blockhash: solana_hash::Hash,
+    ) -> Result<(), SignerError> {
+        if let VersionedMessage::V1(message) = &self.message {
+            message
+                .validate()
+                .map_err(|_| SignerError::InvalidInput("invalid message".to_string()))?;
+        }
+        let num_required_signatures = usize::from(self.message.header().num_required_signatures);
+        let required_signers = self
+            .message
+            .static_account_keys()
+            .get(..num_required_signatures)
+            .ok_or_else(|| SignerError::InvalidInput("invalid message".to_string()))?;
+        if self.signatures.len() != required_signers.len() {
+            return Err(SignerError::InvalidInput("invalid signatures".to_string()));
+        }
+        let positions = signers
+            .iter()
+            .map(|signer| {
+                let address = signer.try_address()?;
+                required_signers
+                    .iter()
+                    .position(|required| *required == address)
+                    .ok_or(SignerError::KeypairPubkeyMismatch)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // A new blockhash changes the message and clears prior signatures, but
+        // only once every signer has signed.
+        let updated_message = (recent_blockhash != *self.message.recent_blockhash()).then(|| {
+            let mut message = self.message.clone();
+            message.set_recent_blockhash(recent_blockhash);
+            message
+        });
+        let message = updated_message.as_ref().unwrap_or(&self.message);
+        let message_data = message.serialize();
+        let mut signatures = TypedSignatures::new();
+        for signer in signers {
+            signer.try_sign_typed(&message_data, &mut signatures)?;
+        }
+        if !allows_typed_signatures(message)
+            && signatures.iter().any(|signature| !signature.is_ed25519())
+        {
+            return Err(SignerError::InvalidInput(
+                "typed signatures are not enabled for this message".to_string(),
+            ));
+        }
+
+        if let Some(message) = updated_message {
+            self.message = message;
+            self.signatures = TypedSignatures::unsigned(self.signatures.len());
+        }
+        for (position, signature) in positions.into_iter().zip(&signatures) {
+            self.signatures.set(position, signature);
         }
         Ok(())
     }
@@ -1534,6 +1616,97 @@ mod tests {
             assert!(tx.sanitize().is_ok());
             assert!(tx.is_signed());
             assert!(tx.verify_and_hash_message().is_ok());
+        }
+
+        #[test]
+        fn deserialize_exact_rejects_trailing_bytes() {
+            let (_, _, tx) = typed_transaction();
+            let mut serialized = wincode::serialize(&tx).unwrap();
+            assert_eq!(
+                wincode::deserialize_exact::<VersionedTransaction>(&serialized).unwrap(),
+                tx
+            );
+            serialized.push(0);
+            assert!(wincode::deserialize_exact::<VersionedTransaction>(&serialized).is_err());
+        }
+
+        #[test]
+        fn partial_sign_typed_mixes_schemes_across_calls() {
+            let fee_payer = MlDsa44Keypair::new();
+            let cosigner = Keypair::new();
+            let message = typed_message(
+                &fee_payer,
+                &cosigner,
+                TransactionConfig::empty().with_typed_signatures(),
+            );
+            let blockhash = *message.recent_blockhash();
+            let mut tx = VersionedTransaction::new_unsigned(message);
+            assert_eq!(tx.signatures, [Signature::default(); 2]);
+
+            tx.try_partial_sign_typed(&[&cosigner], blockhash).unwrap();
+            assert!(!tx.is_signed());
+            assert_eq!(
+                tx.signatures.get(1).unwrap(),
+                cosigner.sign_message(&tx.message.serialize())
+            );
+
+            // The Ed25519 placeholder grows into an ML-DSA-44 entry in place.
+            tx.try_partial_sign_typed(&[&fee_payer], blockhash).unwrap();
+            assert!(tx.is_signed());
+            assert_eq!(
+                tx.signatures.get(0).unwrap().scheme(),
+                SignatureScheme::MlDsa44
+            );
+            assert!(tx.verify_and_hash_message().is_ok());
+            let serialized = wincode::serialize(&tx).unwrap();
+            assert_eq!(
+                wincode::deserialize_exact::<VersionedTransaction>(&serialized).unwrap(),
+                tx
+            );
+
+            // A new blockhash clears prior signatures.
+            let new_blockhash = Hash::new_unique();
+            tx.try_partial_sign_typed(&[&fee_payer], new_blockhash)
+                .unwrap();
+            assert_eq!(*tx.message.recent_blockhash(), new_blockhash);
+            assert_eq!(tx.signatures.get(1).unwrap(), Signature::default());
+            tx.try_partial_sign_typed(&[&cosigner], new_blockhash)
+                .unwrap();
+            assert!(tx.verify_and_hash_message().is_ok());
+        }
+
+        #[test]
+        fn partial_sign_typed_errors_leave_transaction_unchanged() {
+            let fee_payer = MlDsa44Keypair::new();
+            let cosigner = Keypair::new();
+            let outsider = Keypair::new();
+
+            // Typed signers require typed signatures to be enabled, even with a
+            // new blockhash.
+            let message = typed_message(&fee_payer, &cosigner, TransactionConfig::empty());
+            let mut tx = VersionedTransaction::new_unsigned(message);
+            tx.try_partial_sign_typed(&[&cosigner], *tx.message.recent_blockhash())
+                .unwrap();
+            let original = tx.clone();
+            assert_eq!(
+                tx.try_partial_sign_typed(&[&fee_payer], Hash::new_unique()),
+                Err(SignerError::InvalidInput(
+                    "typed signatures are not enabled for this message".to_string()
+                ))
+            );
+            assert_eq!(tx, original);
+
+            assert_eq!(
+                tx.try_partial_sign_typed(&[&cosigner, &outsider], Hash::new_unique()),
+                Err(SignerError::KeypairPubkeyMismatch)
+            );
+            assert_eq!(tx, original);
+
+            tx.signatures.truncate(1);
+            assert_eq!(
+                tx.try_partial_sign_typed(&[&cosigner], Hash::default()),
+                Err(SignerError::InvalidInput("invalid signatures".to_string()))
+            );
         }
 
         #[test]

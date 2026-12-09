@@ -373,6 +373,23 @@ impl TypedSignatures {
         })
     }
 
+    /// Returns the entry hashing leaves of the signatures, in order
+    /// ([SIMD-0759]).
+    ///
+    /// An Ed25519 signature's leaf is its 64-byte signature, exactly as for
+    /// transactions without typed signatures enabled. Any other signature's
+    /// leaf is its scheme-prefixed entry, so leaves of different schemes cannot
+    /// be confused.
+    ///
+    /// [SIMD-0759]: https://github.com/solana-foundation/solana-improvement-documents/pull/759
+    pub fn entry_leaves(&self) -> impl Iterator<Item = &[u8]> {
+        self.prefixed_entries()
+            .map(|entry| match entry.split_first() {
+                Some((&scheme, signature)) if scheme == SignatureScheme::Ed25519 as u8 => signature,
+                _ => entry,
+            })
+    }
+
     /// Returns the signature at `index`.
     pub fn get(&self, index: usize) -> Option<TypedSignature<'_>> {
         self.iter().nth(index)
@@ -595,6 +612,49 @@ impl From<Signature> for TransactionId {
 impl From<Hash> for TransactionId {
     fn from(hash: Hash) -> Self {
         Self::MessageHash(hash)
+    }
+}
+
+/// Errors produced when parsing a [`TransactionId`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseTransactionIdError {
+    /// The string is not valid base58.
+    Invalid,
+    /// The decoded length is neither a signature's nor a message hash's.
+    WrongSize,
+}
+
+impl core::error::Error for ParseTransactionIdError {}
+
+impl fmt::Display for ParseTransactionIdError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Invalid => f.write_str("invalid base58 transaction identifier"),
+            Self::WrongSize => f.write_str("transaction identifier is neither 64 nor 32 bytes"),
+        }
+    }
+}
+
+/// Parses base58: 64 bytes is a signature and 32 bytes is a message hash.
+impl core::str::FromStr for TransactionId {
+    type Err = ParseTransactionIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut bytes = [0u8; SIGNATURE_BYTES];
+        let len = bs58::decode(s)
+            .onto(&mut bytes[..])
+            .map_err(|err| match err {
+                bs58::decode::Error::BufferTooSmall => ParseTransactionIdError::WrongSize,
+                _ => ParseTransactionIdError::Invalid,
+            })?;
+        match len {
+            SIGNATURE_BYTES => Ok(Self::Signature(Signature::from(bytes))),
+            solana_hash::HASH_BYTES => bytes
+                .first_chunk()
+                .map(|hash| Self::MessageHash(Hash::new_from_array(*hash)))
+                .ok_or(ParseTransactionIdError::WrongSize),
+            _ => Err(ParseTransactionIdError::WrongSize),
+        }
     }
 }
 
@@ -983,5 +1043,54 @@ mod tests {
         assert_eq!(signature.as_bytes().len(), 64);
         assert_eq!(message_hash.as_bytes().len(), 32);
         assert_ne!(signature.to_string().len(), message_hash.to_string().len());
+    }
+
+    #[test]
+    fn transaction_ids_parse_by_length() {
+        extern crate std;
+        use std::string::ToString;
+
+        for id in [
+            TransactionId::from(Signature::from([7; 64])),
+            TransactionId::from(Hash::new_from_array([7; 32])),
+        ] {
+            assert_eq!(id.to_string().parse(), Ok(id));
+        }
+        assert_eq!(
+            bs58::encode([7; 48]).into_string().parse::<TransactionId>(),
+            Err(ParseTransactionIdError::WrongSize)
+        );
+        assert_eq!(
+            bs58::encode([7; 65]).into_string().parse::<TransactionId>(),
+            Err(ParseTransactionIdError::WrongSize)
+        );
+        assert_eq!(
+            "0OIl".parse::<TransactionId>(),
+            Err(ParseTransactionIdError::Invalid)
+        );
+    }
+
+    #[test]
+    fn entry_leaves_match_simd_0759() {
+        let ed25519 = Signature::from([3; 64]);
+        let mut signatures = TypedSignatures::new();
+        signatures
+            .push_parts(
+                SignatureScheme::MlDsa44,
+                254,
+                &[4; ML_DSA_44_PUBLIC_KEY_BYTES],
+                &[5; ML_DSA_44_SIGNATURE_BYTES],
+            )
+            .unwrap();
+        signatures.push_ed25519(&ed25519);
+
+        let leaves: Vec<&[u8]> = signatures.entry_leaves().collect();
+        assert_eq!(leaves.len(), 2);
+        // Typed signatures keep their scheme prefix.
+        assert_eq!(leaves[0], [&[0x01][..], &ml_dsa_data(254)].concat());
+        // Ed25519 leaves are the bare signature, as without typed signatures.
+        assert_eq!(leaves[1], ed25519.as_ref());
+        // Leaves borrow from the buffer.
+        assert_eq!(leaves[0].as_ptr(), signatures.as_bytes().as_ptr());
     }
 }
