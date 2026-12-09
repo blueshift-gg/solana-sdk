@@ -1562,9 +1562,9 @@ mod tests {
                     + 1
                     + SIGNATURE_SIZE
             );
-            // A single ML-DSA-44 signer fits within the current 4096-byte v1
-            // transaction size limit.
-            assert!(serialized.len() <= 4096);
+            // A single ML-DSA-44 signer fits within the 8192-byte v1
+            // transaction size limit (SIMD-0742).
+            assert!(serialized.len() <= 8192);
 
             let deserialized: VersionedTransaction = wincode::deserialize(&serialized).unwrap();
             assert_eq!(deserialized, tx);

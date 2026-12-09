@@ -23,12 +23,14 @@ pub struct WireInstructionHeader {
 /// Version byte for V1 messages (decimal 129).
 pub const V1_PREFIX: u8 = MESSAGE_VERSION_PREFIX | 1;
 
-/// Maximum transaction size for V1 format in bytes.
+/// Maximum transaction size for V1 format in bytes ([SIMD-0742]).
+///
+/// [SIMD-0742]: https://github.com/solana-foundation/solana-improvement-documents/pull/742
 #[deprecated(
     since = "6.1.0",
     note = "Not enforced by this crate; the v1 transaction size limit is a protocol limit defined by validators"
 )]
-pub const MAX_TRANSACTION_SIZE: usize = 4096;
+pub const MAX_TRANSACTION_SIZE: usize = 8192;
 
 /// Default heap size in bytes when not specified.
 ///

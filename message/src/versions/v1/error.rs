@@ -28,7 +28,7 @@ pub enum MessageError {
     TooManyInstructions,
     /// Unexpected trailing data after message.
     TrailingData,
-    /// Transaction exceeds maximum size (4096 bytes).
+    /// Transaction exceeds maximum size (8192 bytes).
     TransactionTooLarge,
     /// Must have at least one signer (fee payer).
     ZeroSigners,
@@ -65,7 +65,7 @@ impl core::fmt::Display for MessageError {
             Self::TooManyAddresses => write!(f, "too many addresses (max 255)"),
             Self::TooManyInstructions => write!(f, "too many instructions (max 255)"),
             Self::TrailingData => write!(f, "unexpected trailing data"),
-            Self::TransactionTooLarge => write!(f, "transaction exceeds max size (4096 bytes)"),
+            Self::TransactionTooLarge => write!(f, "transaction exceeds max size (8192 bytes)"),
             Self::ZeroSigners => write!(f, "must have at least one signer (fee payer)"),
             Self::InvalidConfigValue => write!(f, "invalid configuration value"),
             Self::NotEnoughAccountKeys => write!(f, "not enough account keys provided"),
