@@ -33,13 +33,14 @@ use {
 mod sanitized;
 pub mod v0;
 pub mod v1;
+pub mod v2;
 
 pub use sanitized::*;
 
 /// Bit mask that indicates whether a serialized message is versioned.
 pub const MESSAGE_VERSION_PREFIX: u8 = 0x80;
 
-/// Either a legacy message, v0 or a v1 message.
+/// Either a legacy message, or a v0, v1 or v2 message.
 ///
 /// # Serialization
 ///
@@ -51,8 +52,8 @@ pub const MESSAGE_VERSION_PREFIX: u8 = 0x80;
     feature = "stable-abi",
     derive(AbiEnumVisitor, AbiExample, StableAbi, StableAbiSample),
     frozen_abi(
-        digest = "9xQQLkQntX2QKgwxbbpeuNrs5V2WopsBa11su46WWCro",
-        abi_digest = "4F9XrnBYkNKecPExdyPDpQSSpegDoSHpaAmgvpWUmT3g",
+        digest = "FxQJDC6txXKG1nh3L8Un4KrL2wccG3PHyTZvRmsdaxQn",
+        abi_digest = "BfdemNkL9uzhfAUecXgLMR2EbiBuLJNfKxTkdvPHGLgE",
         abi_serializer = "wincode",
         test_roundtrip = "eq_and_wire"
     )
@@ -62,6 +63,9 @@ pub enum VersionedMessage {
     Legacy(LegacyMessage),
     V0(v0::Message),
     V1(v1::Message),
+    /// A v1 message with the v2 version byte, whose transaction carries typed
+    /// signatures.
+    V2(v1::Message),
 }
 
 impl VersionedMessage {
@@ -69,7 +73,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.sanitize(),
             Self::V0(message) => message.sanitize(),
-            Self::V1(message) => message.sanitize(),
+            Self::V1(message) | Self::V2(message) => message.sanitize(),
         }
     }
 
@@ -77,7 +81,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.header,
             Self::V0(message) => &message.header,
-            Self::V1(message) => &message.header,
+            Self::V1(message) | Self::V2(message) => &message.header,
         }
     }
 
@@ -85,7 +89,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.account_keys,
             Self::V0(message) => &message.account_keys,
-            Self::V1(message) => &message.account_keys,
+            Self::V1(message) | Self::V2(message) => &message.account_keys,
         }
     }
 
@@ -93,7 +97,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(_) => None,
             Self::V0(message) => Some(&message.address_table_lookups),
-            Self::V1(_) => None,
+            Self::V1(_) | Self::V2(_) => None,
         }
     }
 
@@ -122,7 +126,7 @@ impl VersionedMessage {
             Self::V0(message) => {
                 message.is_maybe_writable_with_reserved_addresses(index, reserved_addresses)
             }
-            Self::V1(message) => {
+            Self::V1(message) | Self::V2(message) => {
                 message.is_maybe_writable_with_reserved_addresses(index, reserved_addresses)
             }
         }
@@ -144,7 +148,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.is_key_called_as_program(key_index),
             Self::V0(message) => message.is_key_called_as_program(key_index),
-            Self::V1(message) => message.is_key_called_as_program(key_index),
+            Self::V1(message) | Self::V2(message) => message.is_key_called_as_program(key_index),
         }
     }
 
@@ -158,7 +162,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.recent_blockhash,
             Self::V0(message) => &message.recent_blockhash,
-            Self::V1(message) => &message.lifetime_specifier,
+            Self::V1(message) | Self::V2(message) => &message.lifetime_specifier,
         }
     }
 
@@ -166,7 +170,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => message.recent_blockhash = recent_blockhash,
             Self::V0(message) => message.recent_blockhash = recent_blockhash,
-            Self::V1(message) => message.lifetime_specifier = recent_blockhash,
+            Self::V1(message) | Self::V2(message) => message.lifetime_specifier = recent_blockhash,
         }
     }
 
@@ -177,7 +181,7 @@ impl VersionedMessage {
         match self {
             Self::Legacy(message) => &message.instructions,
             Self::V0(message) => &message.instructions,
-            Self::V1(message) => &message.instructions,
+            Self::V1(message) | Self::V2(message) => &message.instructions,
         }
     }
 
@@ -234,6 +238,12 @@ impl serde::Serialize for VersionedMessage {
 
                 let mut seq = serializer.serialize_tuple(2)?;
                 seq.serialize_element(&crate::v1::V1_PREFIX)?;
+                seq.serialize_element(message)?;
+                seq.end()
+            }
+            Self::V2(message) => {
+                let mut seq = serializer.serialize_tuple(2)?;
+                seq.serialize_element(&crate::v2::V2_PREFIX)?;
                 seq.serialize_element(message)?;
                 seq.end()
             }
@@ -357,6 +367,14 @@ impl<'de> serde::Deserialize<'de> for VersionedMessage {
                                     },
                                 )?))
                             }
+                            2 => {
+                                Ok(VersionedMessage::V2(seq.next_element()?.ok_or_else(
+                                    || {
+                                        // will never happen since tuple length is always 2
+                                        de::Error::invalid_length(1, &self)
+                                    },
+                                )?))
+                            }
                             127 => {
                                 // 0xff is used as the first byte of the off-chain messages
                                 // which corresponds to version 127 of the versioned messages.
@@ -382,7 +400,7 @@ impl<'de> serde::Deserialize<'de> for VersionedMessage {
 unsafe impl<C: Config> SchemaWrite<C> for VersionedMessage {
     type Src = Self;
 
-    // V0 and V1 add +1 for message version prefix
+    // V0, V1 and V2 add +1 for message version prefix
     #[allow(clippy::arithmetic_side_effects)]
     #[inline(always)]
     fn size_of(src: &Self::Src) -> WriteResult<usize> {
@@ -393,11 +411,11 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedMessage {
             VersionedMessage::V0(message) => {
                 Ok(1 + <v0::Message as SchemaWrite<C>>::size_of(message)?)
             }
-            VersionedMessage::V1(message) => Ok(1 + message.size()),
+            VersionedMessage::V1(message) | VersionedMessage::V2(message) => Ok(1 + message.size()),
         }
     }
 
-    // V0 and V1 add +1 for message version prefix
+    // V0, V1 and V2 add +1 for message version prefix
     #[allow(clippy::arithmetic_side_effects)]
     #[inline(always)]
     fn write(mut writer: impl Writer, src: &Self::Src) -> WriteResult<()> {
@@ -411,6 +429,10 @@ unsafe impl<C: Config> SchemaWrite<C> for VersionedMessage {
             }
             VersionedMessage::V1(message) => {
                 <u8 as SchemaWrite<C>>::write(writer.by_ref(), &crate::v1::V1_PREFIX)?;
+                <v1::Message as SchemaWrite<C>>::write(writer, message)
+            }
+            VersionedMessage::V2(message) => {
+                <u8 as SchemaWrite<C>>::write(writer.by_ref(), &crate::v2::V2_PREFIX)?;
                 <v1::Message as SchemaWrite<C>>::write(writer, message)
             }
         }
@@ -443,6 +465,12 @@ unsafe impl<'de, C: Config> SchemaReadContext<'de, C, u8> for VersionedMessage {
                 1 => {
                     let message = <v1::Message as SchemaRead<C>>::get(reader)?;
                     dst.write(VersionedMessage::V1(message));
+
+                    Ok(())
+                }
+                2 => {
+                    let message = <v1::Message as SchemaRead<C>>::get(reader)?;
+                    dst.write(VersionedMessage::V2(message));
 
                     Ok(())
                 }
@@ -714,6 +742,40 @@ mod tests {
     }
 
     #[cfg(feature = "wincode")]
+    #[test]
+    fn test_v2_message_roundtrip() {
+        let message = v1::MessageBuilder::new()
+            .required_signatures(1)
+            .lifetime_specifier(Hash::new_unique())
+            .accounts(vec![Address::new_unique(), Address::new_unique()])
+            .priority_fee(1000)
+            .instruction(CompiledInstruction {
+                program_id_index: 1,
+                accounts: vec![0],
+                data: vec![1, 2, 3, 4],
+            })
+            .build()
+            .unwrap();
+
+        let v1 = VersionedMessage::V1(message.clone());
+        let v2 = VersionedMessage::V2(message);
+        let v1_bytes = v1.serialize();
+        let v2_bytes = v2.serialize();
+
+        // A v2 message is a v1 message with its own version byte, so the two
+        // never share a signing message.
+        assert_eq!(v2_bytes[0], crate::v2::V2_PREFIX);
+        assert_eq!(v1_bytes[1..], v2_bytes[1..]);
+        assert_ne!(v1.hash(), v2.hash());
+
+        assert_eq!(
+            wincode::deserialize::<VersionedMessage>(&v2_bytes).unwrap(),
+            v2
+        );
+        let json = serde_json::to_string(&v2).unwrap();
+        assert_eq!(serde_json::from_str::<VersionedMessage>(&json).unwrap(), v2);
+    }
+
     #[test]
     fn test_v1_wincode_roundtrip() {
         let test_messages = [
