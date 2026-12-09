@@ -1,16 +1,15 @@
 #[cfg(feature = "verify")]
 use solana_transaction_error::TransactionResult;
 use {
-    crate::versioned::VersionedTransaction, alloc::vec::Vec,
-    solana_message::SanitizedVersionedMessage, solana_sanitize::SanitizeError,
-    solana_signature::Signature,
+    crate::versioned::VersionedTransaction, solana_message::SanitizedVersionedMessage,
+    solana_sanitize::SanitizeError, solana_typed_signature::TypedSignatures,
 };
 
 /// Wraps a sanitized `VersionedTransaction` to provide a safe API
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SanitizedVersionedTransaction {
     /// List of signatures
-    pub(crate) signatures: Vec<Signature>,
+    pub(crate) signatures: TypedSignatures,
     /// Message to sign.
     pub(crate) message: SanitizedVersionedMessage,
 }
@@ -35,7 +34,7 @@ impl SanitizedVersionedTransaction {
         &self.message
     }
 
-    pub fn signatures(&self) -> &[Signature] {
+    pub fn signatures(&self) -> &TypedSignatures {
         &self.signatures
     }
 
@@ -48,7 +47,7 @@ impl SanitizedVersionedTransaction {
     #[cfg(feature = "verify")]
     pub fn verify_and_hash_message(&self) -> TransactionResult<solana_hash::Hash> {
         let message_bytes = self.message.message.serialize();
-        crate::verify_signatures(
+        crate::verify_typed_signatures(
             &self.signatures,
             self.message.message.static_account_keys(),
             &message_bytes,
@@ -59,7 +58,7 @@ impl SanitizedVersionedTransaction {
     }
 
     /// Consumes the SanitizedVersionedTransaction, returning the fields individually.
-    pub fn destruct(self) -> (Vec<Signature>, SanitizedVersionedMessage) {
+    pub fn destruct(self) -> (TypedSignatures, SanitizedVersionedMessage) {
         (self.signatures, self.message)
     }
 }
@@ -68,7 +67,6 @@ impl SanitizedVersionedTransaction {
 mod tests {
     use {
         super::*,
-        alloc::vec,
         solana_hash::Hash,
         solana_keypair::Keypair,
         solana_message::{v0, VersionedMessage},
@@ -80,7 +78,7 @@ mod tests {
     #[test]
     fn test_try_new_with_invalid_signatures() {
         let tx = VersionedTransaction {
-            signatures: vec![],
+            signatures: TypedSignatures::new(),
             message: VersionedMessage::V0(
                 v0::Message::try_compile(&Pubkey::new_unique(), &[], &[], Hash::default()).unwrap(),
             ),
@@ -99,7 +97,7 @@ mod tests {
         message.header.num_readonly_signed_accounts += 1;
 
         let tx = VersionedTransaction {
-            signatures: vec![Signature::default()],
+            signatures: TypedSignatures::unsigned(1),
             message: VersionedMessage::V0(message),
         };
 
@@ -125,7 +123,7 @@ mod tests {
             Ok(VersionedMessage::hash_raw_message(&message_bytes))
         );
 
-        tx.signatures[0] = Signature::default();
+        tx.signatures = TypedSignatures::unsigned(1);
         assert_eq!(
             tx.verify_and_hash_message(),
             Err(TransactionError::SignatureFailure)
