@@ -269,13 +269,18 @@ impl PartialEq<Signature> for TypedSignature<'_> {
 }
 
 /// Base58. An Ed25519 signature displays exactly as a [`Signature`]; other
-/// schemes display their full data. Use [`TransactionId`] to display a
-/// transaction's identifier.
+/// schemes display their scheme-prefixed entry, as serialized in a
+/// transaction. Use [`TransactionId`] to display a transaction's identifier.
 impl fmt::Display for TypedSignature<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self.as_ed25519() {
             Some(signature) => signature.fmt(f),
-            None => f.write_str(&bs58::encode(self.data).into_string()),
+            None => {
+                let mut entry = Vec::with_capacity(self.prefixed_len());
+                entry.push(self.scheme as u8);
+                entry.extend_from_slice(self.data);
+                f.write_str(&bs58::encode(entry).into_string())
+            }
         }
     }
 }
@@ -592,6 +597,9 @@ pub enum TransactionId {
     MessageHash(Hash),
 }
 
+/// The padding that follows a message hash in a [`TransactionId`] key.
+const MESSAGE_HASH_KEY_PADDING: [u8; 32] = [0xff; 32];
+
 impl TransactionId {
     /// Returns the identifier's bytes: 64 for a signature, 32 for a message
     /// hash.
@@ -599,6 +607,34 @@ impl TransactionId {
         match self {
             Self::Signature(signature) => signature.as_ref(),
             Self::MessageHash(hash) => hash.as_ref(),
+        }
+    }
+
+    /// Encodes the identifier as a fixed 64-byte key, for storage and
+    /// interfaces indexed by signature.
+    ///
+    /// A signature is its own key. A message hash is followed by 32 `0xff`
+    /// bytes, which no valid Ed25519 signature ends with: the second half of a
+    /// signature is a canonical scalar, whose last byte is at most `0x10`.
+    pub fn to_key(&self) -> Signature {
+        match self {
+            Self::Signature(signature) => *signature,
+            Self::MessageHash(hash) => {
+                let mut key = [0u8; SIGNATURE_BYTES];
+                let (hash_bytes, padding) = key.split_at_mut(solana_hash::HASH_BYTES);
+                hash_bytes.copy_from_slice(hash.as_ref());
+                padding.copy_from_slice(&MESSAGE_HASH_KEY_PADDING);
+                Signature::from(key)
+            }
+        }
+    }
+
+    /// Decodes a key produced by [`Self::to_key`].
+    pub fn from_key(key: &Signature) -> Self {
+        let (hash, padding) = key.as_ref().split_at(solana_hash::HASH_BYTES);
+        match (hash.first_chunk(), padding == MESSAGE_HASH_KEY_PADDING) {
+            (Some(hash), true) => Self::MessageHash(Hash::new_from_array(*hash)),
+            _ => Self::Signature(*key),
         }
     }
 }
@@ -862,7 +898,7 @@ mod tests {
         assert_eq!(signature.as_ed25519(), None);
         assert_eq!(
             alloc::string::ToString::to_string(&signature),
-            bs58::encode(&data).into_string()
+            bs58::encode([&[0x01][..], &data].concat()).into_string()
         );
     }
 
@@ -1043,6 +1079,28 @@ mod tests {
         assert_eq!(signature.as_bytes().len(), 64);
         assert_eq!(message_hash.as_bytes().len(), 32);
         assert_ne!(signature.to_string().len(), message_hash.to_string().len());
+    }
+
+    #[test]
+    fn transaction_id_keys_round_trip() {
+        let signature = TransactionId::from(Signature::from([0x10; 64]));
+        let message_hash = TransactionId::from(Hash::new_from_array([7; 32]));
+        assert_eq!(signature.to_key(), Signature::from([0x10; 64]));
+        assert_eq!(&message_hash.to_key().as_ref()[..32], &[7; 32]);
+        assert_eq!(&message_hash.to_key().as_ref()[32..], &[0xff; 32]);
+        for id in [signature, message_hash] {
+            assert_eq!(TransactionId::from_key(&id.to_key()), id);
+        }
+
+        // Real Ed25519 signatures are never mistaken for message hash keys.
+        let keypair = Keypair::new();
+        for message in [&b"a"[..], b"b", b"c"] {
+            let signature = keypair.sign_message(message);
+            assert_eq!(
+                TransactionId::from_key(&signature),
+                TransactionId::Signature(signature)
+            );
+        }
     }
 
     #[test]
