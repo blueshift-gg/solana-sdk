@@ -109,6 +109,7 @@ members = [
     "time-utils",
     "transaction",
     "transaction-error",
+    "typed-signature",
     "validator-exit",
     "vote-interface",
     "vote-keys",
@@ -179,6 +180,7 @@ criterion = "0.5.1"
 dashmap = { version = ">=5.0.0, <7.0.0", features = ["serde"] }
 derivation-path = { version = "0.2.0", default-features = false }
 ff = "0.13.1"
+fips204 = { version = "0.5.0", default-features = false, features = ["ml-dsa-44"] }
 five8 = "1.0.0"
 five8_const = "1.0.0"
 five8_core = "1.0.0"
@@ -307,6 +309,7 @@ solana-sysvar-id = { path = "sysvar-id", version = "3.0.0" }
 solana-time-utils = { path = "time-utils", version = "3.0.0" }
 solana-transaction = { path = "transaction", version = "6.0.0", default-features = false }
 solana-transaction-error = { path = "transaction-error", version = "4.1.0" }
+solana-typed-signature = { path = "typed-signature", version = "0.1.0", default-features = false }
 solana-vote-interface = { path = "vote-interface", version = "9.0.0" }
 static_assertions = "1.1.0"
 strum = "0.24"
