@@ -20,8 +20,8 @@ pub fn is_simple_vote_transaction(
         .program_instructions_iter()
         .map(|(program_id, _ix)| program_id);
 
-    is_simple_vote_transaction_impl(
-        &sanitized_versioned_transaction.signatures,
+    is_simple_vote_transaction_with_num_signatures(
+        sanitized_versioned_transaction.signatures.iter().count(),
         is_legacy_message,
         instruction_programs,
     )
@@ -36,9 +36,22 @@ pub fn is_simple_vote_transaction(
 pub fn is_simple_vote_transaction_impl<'a>(
     signatures: &[Signature],
     is_legacy_message: bool,
+    instruction_programs: impl Iterator<Item = &'a Address>,
+) -> bool {
+    is_simple_vote_transaction_with_num_signatures(
+        signatures.len(),
+        is_legacy_message,
+        instruction_programs,
+    )
+}
+
+#[inline]
+fn is_simple_vote_transaction_with_num_signatures<'a>(
+    num_signatures: usize,
+    is_legacy_message: bool,
     mut instruction_programs: impl Iterator<Item = &'a Address>,
 ) -> bool {
-    signatures.len() < 3
+    num_signatures < 3
         && is_legacy_message
         && instruction_programs
             .next()

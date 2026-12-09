@@ -170,6 +170,23 @@ fn verify_signatures(
     }
 }
 
+#[cfg(feature = "verify")]
+fn verify_typed_signatures(
+    signatures: &solana_typed_signature::TypedSignatures,
+    account_keys: &[Address],
+    message_bytes: &[u8],
+) -> TransactionResult<()> {
+    if signatures
+        .iter()
+        .zip(account_keys)
+        .any(|(signature, address)| !signature.verify(address, message_bytes))
+    {
+        Err(TransactionError::SignatureFailure)
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum TransactionVerificationMode {
     HashOnly,
