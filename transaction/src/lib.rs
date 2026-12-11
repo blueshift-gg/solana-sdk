@@ -147,6 +147,7 @@ pub use {
 
 #[cfg(feature = "std")]
 pub mod sanitized;
+pub mod txid;
 pub mod versioned;
 
 #[cfg(feature = "verify")]

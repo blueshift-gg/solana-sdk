@@ -197,6 +197,21 @@ impl VersionedMessage {
         Self::hash_raw_message(&message_bytes)
     }
 
+    #[cfg(all(feature = "wincode", feature = "blake3"))]
+    /// Compute the transaction ID of this transaction's message: its
+    /// [message hash](Self::hash) (#763)
+    pub fn txid(&self) -> Hash {
+        self.hash()
+    }
+
+    #[cfg(feature = "blake3")]
+    /// Compute the transaction ID of a raw transaction message: its
+    /// [message hash](Self::hash_raw_message), the BLAKE3 hash of
+    /// `solana-tx-message-v1` followed by the message bytes (#763)
+    pub fn txid_raw_message(message_bytes: &[u8]) -> Hash {
+        Self::hash_raw_message(message_bytes)
+    }
+
     #[cfg(feature = "blake3")]
     /// Compute the blake3 hash of a raw transaction message
     pub fn hash_raw_message(message_bytes: &[u8]) -> Hash {
@@ -525,6 +540,113 @@ mod tests {
         program_id_index: u8,
         instr_accounts: Vec<u8>,
         data: Vec<u8>,
+    }
+
+    /// One message of each version, built from fixed addresses, for
+    /// transaction ID test vectors.
+    #[cfg(all(feature = "blake3", feature = "wincode"))]
+    fn txid_vector_messages() -> [VersionedMessage; 4] {
+        let address = |byte| Address::new_from_array([byte; 32]);
+        let (payer, recipient, program) = (address(1), address(2), address(3));
+        let blockhash = Hash::new_from_array([4; 32]);
+        let instruction = Instruction::new_with_bytes(
+            program,
+            &[1, 2, 3],
+            vec![
+                AccountMeta::new(payer, true),
+                AccountMeta::new(recipient, false),
+            ],
+        );
+        let lookup_table = crate::AddressLookupTableAccount {
+            key: address(5),
+            addresses: vec![recipient],
+        };
+        let v1_message = || {
+            crate::v1::Message::try_compile_with_config(
+                &payer,
+                core::slice::from_ref(&instruction),
+                blockhash,
+                crate::v1::TransactionConfig {
+                    compute_unit_limit: Some(10_000),
+                    ..crate::v1::TransactionConfig::empty()
+                },
+            )
+            .unwrap()
+        };
+        [
+            VersionedMessage::Legacy(LegacyMessage::new_with_blockhash(
+                core::slice::from_ref(&instruction),
+                Some(&payer),
+                &blockhash,
+            )),
+            VersionedMessage::V0(
+                crate::v0::Message::try_compile(
+                    &payer,
+                    core::slice::from_ref(&instruction),
+                    &[lookup_table],
+                    blockhash,
+                )
+                .unwrap(),
+            ),
+            VersionedMessage::V1(v1_message()),
+            VersionedMessage::V2(v1_message()),
+        ]
+    }
+
+    /// Transaction IDs of one message of each version, computed from the
+    /// encodings below with an independent BLAKE3 implementation in Python.
+    #[cfg(all(feature = "blake3", feature = "wincode"))]
+    #[test]
+    fn test_txid_message_vectors() {
+        const VECTORS: [(&str, &str); 4] = [
+            (
+                "010001030101010101010101010101010101010101010101010101010101010101010101020202020202020202020202020202020202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404010202000103010203",
+                "d2054d557329effb32b86bc7af058c28cc68d6df34207cbedda68b0d8e1f3242",
+            ),
+            (
+                "8001000102010101010101010101010101010101010101010101010101010101010101010103030303030303030303030303030303030303030303030303030303030303030404040404040404040404040404040404040404040404040404040404040404010102000203010203010505050505050505050505050505050505050505050505050505050505050505010000",
+                "38ea2be94560b54d24513cbf14f117420119067ee5406e4eb0557d1682e4ac74",
+            ),
+            (
+                "81010001040000000404040404040404040404040404040404040404040404040404040404040404010301010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030310270000020203000001010203",
+                "63705e472420737f6eb598de74931caeb5d812981e798d593831413262153d96",
+            ),
+            (
+                "82010001040000000404040404040404040404040404040404040404040404040404040404040404010301010101010101010101010101010101010101010101010101010101010101010202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030310270000020203000001010203",
+                "d5fbdabcd1c7d623af43ddc21cf404e3e3ea62459c2520de5448ae318e5dac9f",
+            ),
+        ];
+        fn from_hex(hex: &str) -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        for (message, (encoding, txid)) in txid_vector_messages().into_iter().zip(VECTORS) {
+            assert_eq!(message.serialize(), from_hex(encoding));
+            assert_eq!(message.txid().as_ref(), from_hex(txid));
+        }
+    }
+
+    #[cfg(feature = "blake3")]
+    #[test]
+    fn test_txid_raw_message_vectors() {
+        // BLAKE3("solana-tx-message-v1" || message), computed with an
+        // independent BLAKE3 implementation in Python.
+        fn from_hex(hex: &str) -> Hash {
+            Hash::new_from_array(core::array::from_fn(|i| {
+                u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()
+            }))
+        }
+        let message: [u8; 100] = core::array::from_fn(|i| i as u8);
+        assert_eq!(
+            VersionedMessage::txid_raw_message(&[]),
+            from_hex("794a539e81ca6392362871431c3db146c088f025db658ed4d7047d6f7e4cf7b8"),
+        );
+        assert_eq!(
+            VersionedMessage::txid_raw_message(&message),
+            from_hex("a14de2f4dc05db618d1cbcb7e247ef9cfec109242c40446040913046ab7ce418"),
+        );
     }
 
     #[test]
