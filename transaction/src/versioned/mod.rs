@@ -273,6 +273,29 @@ impl VersionedTransaction {
         }
     }
 
+    /// Returns this transaction's ID: its message hash, the BLAKE3 hash of
+    /// its serialized message (#763).
+    #[cfg(feature = "blake3")]
+    pub fn txid(&self) -> solana_hash::Hash {
+        self.message.txid()
+    }
+
+    /// Returns the key this transaction is indexed by: the [index
+    /// key](crate::txid::index_key) of its transaction ID for a v2
+    /// transaction, otherwise its first signature, which is always Ed25519.
+    ///
+    /// Returns `None` if a non-v2 transaction has no Ed25519 first signature.
+    #[cfg(feature = "blake3")]
+    pub fn index_key(&self) -> Option<Signature> {
+        match self.message {
+            VersionedMessage::V2(_) => Some(crate::txid::index_key(&self.txid())),
+            _ => self
+                .signatures
+                .first()
+                .and_then(|signature| signature.as_ed25519().copied()),
+        }
+    }
+
     /// Returns whether every required signature is present.
     ///
     /// This checks for default signatures and the signature count; it does not
