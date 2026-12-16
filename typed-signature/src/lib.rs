@@ -234,18 +234,19 @@ impl<'a> TypedSignature<'a> {
         match self.scheme {
             SignatureScheme::Ed25519 => false,
             SignatureScheme::MlDsa44 => {
-                use fips204::traits::{SerDes, Verifier};
+                use ml_dsa::{EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
 
-                let (Ok(public_key), Ok(signature)) =
-                    (self.public_key().try_into(), self.signature().try_into())
-                else {
+                let (Ok(public_key), Ok(signature)) = (
+                    EncodedVerifyingKey::<MlDsa44>::try_from(self.public_key()),
+                    Signature::<MlDsa44>::try_from(self.signature()),
+                ) else {
                     return false;
                 };
-                let Ok(public_key) = fips204::ml_dsa_44::PublicKey::try_from_bytes(public_key)
-                else {
-                    return false;
-                };
-                public_key.verify(message, signature, &[])
+                VerifyingKey::<MlDsa44>::decode(&public_key).verify_with_context(
+                    message,
+                    &[],
+                    &signature,
+                )
             }
         }
     }

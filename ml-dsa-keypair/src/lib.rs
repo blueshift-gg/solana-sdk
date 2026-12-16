@@ -20,10 +20,7 @@
 
 use {
     core::fmt,
-    fips204::{
-        ml_dsa_44,
-        traits::{KeyGen, SerDes, Signer as _},
-    },
+    ml_dsa::{ExpandedSigningKey, MlDsa44},
     solana_address::Address,
     solana_signer::SignerError,
     solana_typed_signature::{
@@ -47,7 +44,7 @@ pub fn derive_key_generation_seed(seed: &[u8; SEED_BYTES]) -> Zeroizing<[u8; 32]
 /// An ML-DSA-44 keypair derived from a secret seed.
 pub struct MlDsa44Keypair {
     seed: Zeroizing<[u8; SEED_BYTES]>,
-    private_key: ml_dsa_44::PrivateKey,
+    signing_key: ExpandedSigningKey<MlDsa44>,
     public_key: [u8; ML_DSA_44_PUBLIC_KEY_BYTES],
     address: Address,
     bump: u8,
@@ -69,15 +66,16 @@ impl MlDsa44Keypair {
     /// Derives a keypair from a secret seed.
     pub fn from_seed(seed: &[u8; SEED_BYTES]) -> Self {
         let xi = derive_key_generation_seed(seed);
-        let (public_key, private_key) = ml_dsa_44::KG::keygen_from_seed(&xi);
-        let public_key = public_key.into_bytes();
+        let signing_key = ExpandedSigningKey::<MlDsa44>::from_seed(&(*xi).into());
+        let public_key: [u8; ML_DSA_44_PUBLIC_KEY_BYTES] =
+            signing_key.verifying_key().encode().into();
         // The chance of no bump yielding an off-curve address is negligible
         // (about 2^-256).
         let (address, bump) = find_address(SignatureScheme::MlDsa44, &public_key)
             .expect("an off-curve typed signer address");
         Self {
             seed: Zeroizing::new(*seed),
-            private_key,
+            signing_key,
             public_key,
             address,
             bump,
@@ -111,9 +109,13 @@ impl MlDsa44Keypair {
     pub fn try_sign(&self, message: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_BYTES], SignerError> {
         let mut randomness = Zeroizing::new([0u8; 32]);
         getrandom::fill(randomness.as_mut()).map_err(|err| SignerError::Custom(err.to_string()))?;
-        self.private_key
-            .try_sign_with_seed(&randomness, message, &[])
-            .map_err(|err| SignerError::Custom(err.to_string()))
+        // ML-DSA.Sign (FIPS 204, Algorithm 2) with an empty context string:
+        // M' = 0x00 || len(ctx) || ctx || M.
+        Ok(self
+            .signing_key
+            .sign_internal(&[&[0, 0], message], &(*randomness).into())
+            .encode()
+            .into())
     }
 }
 
@@ -182,8 +184,12 @@ mod tests {
     fn keypair_matches_fips_204_key_generation() {
         let seed = test_seed();
         let keypair = MlDsa44Keypair::from_seed(&seed);
-        let (public_key, _) = ml_dsa_44::KG::keygen_from_seed(&derive_key_generation_seed(&seed));
-        assert_eq!(keypair.public_key(), &public_key.into_bytes());
+        let signing_key =
+            ExpandedSigningKey::<MlDsa44>::from_seed(&(*derive_key_generation_seed(&seed)).into());
+        assert_eq!(
+            keypair.public_key().as_slice(),
+            signing_key.verifying_key().encode().as_slice()
+        );
         assert_eq!(
             derive_address(
                 SignatureScheme::MlDsa44,

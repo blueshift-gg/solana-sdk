@@ -16,8 +16,8 @@ all-features = true
 rustdoc-args = ["--cfg=docsrs"]
 
 [dependencies]
-fips204 = { workspace = true }
 getrandom = { workspace = true }
+ml-dsa = { workspace = true, features = ["zeroize"] }
 solana-address = { workspace = true }
 solana-sha256-hasher = { workspace = true, features = ["sha2"] }
 solana-signer = { workspace = true }

@@ -29,12 +29,12 @@ stable-abi = [
     "solana-signature/stable-abi",
 ]
 std = []
-verify = ["dep:fips204", "solana-signature/verify"]
+verify = ["dep:ml-dsa", "solana-signature/verify"]
 
 [dependencies]
 bs58 = { workspace = true, features = ["alloc"] }
 bytemuck = { workspace = true }
-fips204 = { workspace = true, optional = true }
+ml-dsa = { workspace = true, optional = true }
 solana-address = { workspace = true, features = ["curve25519"] }
 solana-frozen-abi = { workspace = true, optional = true }
 solana-frozen-abi-macro = { workspace = true, optional = true }
