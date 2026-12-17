@@ -17,6 +17,9 @@
 //!
 //! which is off-curve, so no Ed25519 private key exists for it.
 //!
+//! ML-DSA signatures bind the signer's address through the FIPS 204 context
+//! string, so a signature is only valid for the address it was made for.
+//!
 //! [SIMD-0759]: https://github.com/solana-foundation/solana-improvement-documents/pull/759
 #![no_std]
 #![cfg_attr(docsrs, feature(doc_cfg))]
@@ -54,7 +57,8 @@ pub const ML_DSA_44_SIGNATURE_BYTES: usize = 2420;
 pub enum SignatureScheme {
     /// Ed25519. The signer's address is its public key.
     Ed25519 = 0x00,
-    /// ML-DSA-44 (FIPS 204), pure mode with an empty context string.
+    /// ML-DSA-44 (FIPS 204), pure mode with the signer's address as the
+    /// context string.
     MlDsa44 = 0x01,
 }
 
@@ -244,7 +248,7 @@ impl<'a> TypedSignature<'a> {
                 };
                 VerifyingKey::<MlDsa44>::decode(&public_key).verify_with_context(
                     message,
-                    &[],
+                    address.as_ref(),
                     &signature,
                 )
             }

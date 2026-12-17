@@ -109,11 +109,15 @@ impl MlDsa44Keypair {
     pub fn try_sign(&self, message: &[u8]) -> Result<[u8; ML_DSA_44_SIGNATURE_BYTES], SignerError> {
         let mut randomness = Zeroizing::new([0u8; 32]);
         getrandom::fill(randomness.as_mut()).map_err(|err| SignerError::Custom(err.to_string()))?;
-        // ML-DSA.Sign (FIPS 204, Algorithm 2) with an empty context string:
-        // M' = 0x00 || len(ctx) || ctx || M.
+        // ML-DSA.Sign (FIPS 204, Algorithm 2) with the signer's address as the
+        // context string: M' = 0x00 || len(ctx) || ctx || M.
+        let context = self.address.as_ref();
         Ok(self
             .signing_key
-            .sign_internal(&[&[0, 0], message], &(*randomness).into())
+            .sign_internal(
+                &[&[0, context.len() as u8], context, message],
+                &(*randomness).into(),
+            )
             .encode()
             .into())
     }
@@ -253,6 +257,19 @@ mod tests {
         assert!(signature.verify(&keypair.address(), message));
         assert!(!signature.verify(&keypair.address(), b"tampered"));
         assert!(!signature.verify(&Address::new_from_array([9; 32]), message));
+    }
+
+    #[test]
+    fn signature_context_is_signer_address() {
+        use ml_dsa::{Signature, VerifyingKey};
+
+        let keypair = MlDsa44Keypair::new();
+        let message = b"typed signer";
+        let signature =
+            Signature::<MlDsa44>::try_from(keypair.try_sign(message).unwrap().as_slice()).unwrap();
+        let verifying_key = VerifyingKey::<MlDsa44>::decode(&(*keypair.public_key()).into());
+        assert!(verifying_key.verify_with_context(message, keypair.address().as_ref(), &signature));
+        assert!(!verifying_key.verify_with_context(message, &[], &signature));
     }
 
     #[test]
