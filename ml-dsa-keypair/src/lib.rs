@@ -300,4 +300,139 @@ mod tests {
             .unwrap()
             .verify(&keypair.address(), message));
     }
+
+    /// Returns an off-curve bump for `keypair` other than its canonical one.
+    fn other_off_curve_bump(keypair: &MlDsa44Keypair) -> (Address, u8) {
+        (0..keypair.bump())
+            .rev()
+            .find_map(|bump| {
+                derive_address(SignatureScheme::MlDsa44, bump, keypair.public_key())
+                    .map(|address| (address, bump))
+            })
+            .expect("a second off-curve bump")
+    }
+
+    /// The address is the signing context, so a signature for one address
+    /// does not verify for another address derived from the same public key.
+    #[test]
+    fn signature_for_another_address_of_the_same_key_fails() {
+        let keypair = MlDsa44Keypair::new();
+        let message = b"typed signer";
+        let signature = keypair.try_sign(message).unwrap();
+        let (other_address, other_bump) = other_off_curve_bump(&keypair);
+        let replayed = rebuild(other_bump, keypair.public_key(), &signature);
+        assert!(!replayed.first().unwrap().verify(&other_address, message));
+    }
+
+    /// The previous verifier, RustCrypto `ml-dsa`, over the same checks as
+    /// `TypedSignature::verify`.
+    fn rustcrypto_verify(
+        address: &Address,
+        bump: u8,
+        public_key: &[u8],
+        signature: &[u8],
+        message: &[u8],
+    ) -> bool {
+        use ml_dsa::{EncodedVerifyingKey, Signature, VerifyingKey};
+
+        derive_address(SignatureScheme::MlDsa44, bump, public_key).as_ref() == Some(address)
+            && match (
+                EncodedVerifyingKey::<MlDsa44>::try_from(public_key),
+                Signature::<MlDsa44>::try_from(signature),
+            ) {
+                (Ok(public_key), Ok(signature)) => VerifyingKey::<MlDsa44>::decode(&public_key)
+                    .verify_with_context(message, address.as_ref(), &signature),
+                _ => false,
+            }
+    }
+
+    /// Offset of the hint `h` in an ML-DSA-44 signature, after the commitment
+    /// hash (32 bytes) and the response `z` (4 polynomials of 576 bytes).
+    const HINT_OFFSET: usize = 32 + 4 * 576;
+    /// Maximum number of hint indices (omega) for ML-DSA-44.
+    const HINT_INDICES: usize = 80;
+
+    /// Validators must agree on every signature, so the verifier must accept
+    /// exactly what the previous verifier, RustCrypto `ml-dsa`, accepted.
+    /// Mutates valid signatures, with a bias to the hint encoding, whose
+    /// canonical-form checks are where implementations could differ.
+    #[test]
+    fn verify_matches_rustcrypto() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let (mut checked, mut accepted) = (0, 0);
+        for key in 0..16u8 {
+            let keypair = MlDsa44Keypair::from_seed(&[key; SEED_BYTES]);
+            let (other_address, other_bump) = other_off_curve_bump(&keypair);
+            let context = keypair.address();
+            for round in 0..64u8 {
+                let mut message = vec![key, round, 0x5a, 0xa5];
+                let mut signature: [u8; ML_DSA_44_SIGNATURE_BYTES] = keypair
+                    .signing_key
+                    .sign_internal(&[&[0, 32], context.as_ref(), &message], &[round; 32].into())
+                    .encode()
+                    .into();
+                let (mut address, mut bump, mut public_key) =
+                    (keypair.address(), keypair.bump(), *keypair.public_key());
+                let r = next() as usize;
+                match round % 9 {
+                    // Unchanged.
+                    0 => {}
+                    // A bit anywhere in the signature.
+                    1 => signature[r % ML_DSA_44_SIGNATURE_BYTES] ^= 1 << ((r >> 32) & 7),
+                    // A byte of the hint.
+                    2 => {
+                        signature[HINT_OFFSET + r % (ML_DSA_44_SIGNATURE_BYTES - HINT_OFFSET)] =
+                            (r >> 32) as u8
+                    }
+                    // An unused hint index slot, which must stay zero.
+                    3 => signature[HINT_OFFSET + HINT_INDICES - 1 - r % 8] = (r >> 32) as u8 | 1,
+                    // A per-polynomial hint count.
+                    4 => {
+                        let count = &mut signature[HINT_OFFSET + HINT_INDICES + r % 4];
+                        *count = if (r >> 32) & 1 == 0 {
+                            count.wrapping_add(1)
+                        } else {
+                            count.wrapping_sub(1)
+                        };
+                    }
+                    // Swapped adjacent hint indices.
+                    5 => signature.swap(HINT_OFFSET, HINT_OFFSET + 1),
+                    // A bit of the public key, under its own address.
+                    6 => {
+                        public_key[r % ML_DSA_44_PUBLIC_KEY_BYTES] ^= 1 << ((r >> 32) & 7);
+                        (address, bump) =
+                            find_address(SignatureScheme::MlDsa44, &public_key).unwrap();
+                    }
+                    // Another message.
+                    7 => {
+                        let len = message.len();
+                        message[r % len] ^= 1;
+                    }
+                    // Another address of the same key, so another context.
+                    _ => (address, bump) = (other_address, other_bump),
+                }
+
+                let expected = rustcrypto_verify(&address, bump, &public_key, &signature, &message);
+                let signatures = rebuild(bump, &public_key, &signature);
+                assert_eq!(
+                    signatures.first().unwrap().verify(&address, &message),
+                    expected,
+                    "key {key}, round {round}",
+                );
+                checked += 1;
+                accepted += usize::from(expected);
+            }
+        }
+        // Only the unchanged signatures verify, and perhaps the occasional
+        // mutation that leaves a valid signature, such as a no-op byte write.
+        assert_eq!(checked, 16 * 64);
+        assert!((16 * 8..=16 * 8 + 32).contains(&accepted), "{accepted}");
+    }
 }

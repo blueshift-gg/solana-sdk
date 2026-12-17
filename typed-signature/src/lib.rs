@@ -238,19 +238,20 @@ impl<'a> TypedSignature<'a> {
         match self.scheme {
             SignatureScheme::Ed25519 => false,
             SignatureScheme::MlDsa44 => {
-                use ml_dsa::{EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
+                use libcrux_ml_dsa::ml_dsa_44::{self, MLDSA44Signature, MLDSA44VerificationKey};
 
-                let (Ok(public_key), Ok(signature)) = (
-                    EncodedVerifyingKey::<MlDsa44>::try_from(self.public_key()),
-                    Signature::<MlDsa44>::try_from(self.signature()),
-                ) else {
+                let (Ok(public_key), Ok(signature)) =
+                    (self.public_key().try_into(), self.signature().try_into())
+                else {
                     return false;
                 };
-                VerifyingKey::<MlDsa44>::decode(&public_key).verify_with_context(
+                ml_dsa_44::verify(
+                    &MLDSA44VerificationKey::new(public_key),
                     message,
                     address.as_ref(),
-                    &signature,
+                    &MLDSA44Signature::new(signature),
                 )
+                .is_ok()
             }
         }
     }
